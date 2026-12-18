@@ -90,7 +90,7 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "revision": "e5f6ddeb269318bbfaddac1e1bd9c751"
   }, {
     "url": "index.html",
-    "revision": "0129761b1d284b2b4df99e304995aec7"
+    "revision": "76db655ab635b77b5ee0c96139ae7282"
   }, {
     "url": "favicon.ico",
     "revision": "0597005b3f3936efcaeba909c0fa80c9"
@@ -98,13 +98,13 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "url": "apple-touch-icon.png",
     "revision": "9b3787f9031c76b364ef23510d363a60"
   }, {
-    "url": "assets/brewpanda-v207.js",
+    "url": "assets/chunk-workbox-window.prod.es5-BqEJf4Xk.js",
     "revision": null
   }, {
-    "url": "assets/brewpanda-v207.css",
+    "url": "assets/brewpanda-main-Dkdab0LG.css",
     "revision": null
   }, {
-    "url": "assets/brewpanda-v207-workbox-window.prod.es5.js",
+    "url": "assets/brewpanda-main-DJv7pS_v.js",
     "revision": null
   }, {
     "url": "apple-touch-icon.png",

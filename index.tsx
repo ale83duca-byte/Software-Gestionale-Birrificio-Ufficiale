@@ -11,8 +11,27 @@ const isLocalDesktopServer =
   (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
 
 if (!isLocalDesktopServer && typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+  let refreshing = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (refreshing) return;
+    refreshing = true;
+    window.location.reload();
+  });
+
   registerSW({
     immediate: true,
+    onRegisteredSW(_swUrl, registration) {
+      if (!registration) return;
+      const checkForUpdate = () => {
+        registration.update().catch(() => {});
+      };
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          checkForUpdate();
+        }
+      });
+      window.setInterval(checkForUpdate, 15 * 60 * 1000);
+    },
     onOfflineReady() {
       console.info('Brew Panda pronta anche offline su questo dispositivo.');
     },

@@ -77,11 +77,11 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        entryFileNames: 'assets/brewpanda-v207.js',
-        chunkFileNames: 'assets/brewpanda-v207-[name].js',
+        entryFileNames: 'assets/brewpanda-main-[hash].js',
+        chunkFileNames: 'assets/chunk-[name]-[hash].js',
         assetFileNames: (assetInfo) => {
           if (assetInfo.name && assetInfo.name.endsWith('.css')) {
-            return 'assets/brewpanda-v207.css';
+            return 'assets/brewpanda-main-[hash][extname]';
           }
           return 'assets/[name]-[hash][extname]';
         },
