@@ -10,7 +10,7 @@ import type {
 } from '../types';
 import { useToast } from '../hooks/useToast';
 import { CONFIG_PACKAGING } from '../constants';
-import { PlusIcon } from './icons';
+import { PlusIcon, TrashIcon } from './icons';
 import { Modal } from './Modal';
 import { computeDualLocationBeerStock } from '../utils/beerStockEngine';
 
@@ -24,12 +24,15 @@ const MONTH_NAMES_FULL = [
     'Luglio', 'Agosto', 'Settembre', 'Ottobre', 'Novembre', 'Dicembre',
 ];
 
-type InventoryCheckMode = 'START_OF_MONTH' | 'YEAR_END_CLOSING';
+type InventoryCheckMode = 'START_OF_MONTH' | 'YEAR_END_CLOSING' | 'MID_MONTH_KEGS';
 
 const makeRowKey = (item: { location?: BeerStorageLocation; cliente: string; nomeBirra: string; lotto: string; formato: string }) =>
     `${item.location || 'MAGAZZINO_CENTRALE'}|${item.cliente}|${item.nomeBirra}|${item.lotto}|${item.formato}`;
 
-const PastCheckItem: React.FC<{ check: BeerInventoryCheck }> = ({ check }) => {
+const PastCheckItem: React.FC<{
+    check: BeerInventoryCheck;
+    onRequestDelete: (check: BeerInventoryCheck) => void;
+}> = ({ check, onRequestDelete }) => {
     const [isOpen, setIsOpen] = useState(false);
     const activeRows = check.items.filter(
         i => i.discrepanza !== 0 || (i.resiContoVendita || 0) > 0 || (i.scartiRilevati || 0) > 0
@@ -42,6 +45,7 @@ const PastCheckItem: React.FC<{ check: BeerInventoryCheck }> = ({ check }) => {
     const totalScartiUnits = check.items.reduce((acc, i) => acc + (i.scartiRilevati || 0), 0);
 
     const isYearEnd = check.checkType === 'YEAR_END_CLOSING' || check.id.includes('CHIUSURA');
+    const isMidMonthKegs = check.checkType === 'MID_MONTH_KEGS' || check.id.startsWith('INV_KEGS_');
 
     const parts = check.date.split('/');
     let currentMonthLabel = '';
@@ -56,46 +60,87 @@ const PastCheckItem: React.FC<{ check: BeerInventoryCheck }> = ({ check }) => {
         previousMonthLabel = isYearEnd ? 'Dicembre' : (MONTH_NAMES_FULL[prevMonthDate.getMonth()] || '');
     }
 
+    const attributedLabel = isYearEnd
+        ? 'Dicembre'
+        : isMidMonthKegs
+            ? `${currentMonthLabel} (Mese Corrente)`
+            : `${previousMonthLabel} (M-1)`;
+
     return (
         <div
             className={`rounded-xl border overflow-hidden shadow-md ${
-                isYearEnd ? 'bg-brew-dark border-amber-500/60 ring-1 ring-amber-500/30' : 'bg-brew-dark border-slate-700'
+                isYearEnd
+                    ? 'bg-brew-dark border-amber-500/60 ring-1 ring-amber-500/30'
+                    : isMidMonthKegs
+                        ? 'bg-brew-dark border-sky-500/60 ring-1 ring-sky-500/20'
+                        : 'bg-brew-dark border-slate-700'
             }`}
         >
-            <button
-                onClick={() => setIsOpen(!isOpen)}
-                className="w-full flex flex-col sm:flex-row sm:items-center justify-between p-3.5 text-left hover:bg-slate-700/40 transition-colors gap-2"
-            >
-                <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-xs font-bold uppercase text-slate-300">
-                            {isYearEnd ? 'Chiusura 31 Dicembre' : `Inizio Mese (${currentMonthLabel})`}
-                        </span>
-                        <span className="text-slate-500">·</span>
-                        <span className="font-extrabold text-lg text-brew-accent">Controllo del {check.date}</span>
-                        <span className="text-slate-500">·</span>
-                        <span className="text-xs font-semibold text-emerald-300">
-                            Vendite assegnate a: {isYearEnd ? 'Dicembre' : `${previousMonthLabel} (M-1)`}
-                        </span>
-                    </div>
+            <div className="flex items-stretch justify-between hover:bg-slate-700/30 transition-colors">
+                <button
+                    type="button"
+                    onClick={() => setIsOpen(!isOpen)}
+                    className="flex-1 flex flex-col sm:flex-row sm:items-center justify-between p-3.5 text-left gap-2"
+                >
+                    <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                            <span
+                                className={`text-xs font-bold uppercase px-2 py-0.5 rounded ${
+                                    isYearEnd
+                                        ? 'bg-amber-900/60 text-amber-300 border border-amber-600/50'
+                                        : isMidMonthKegs
+                                            ? 'bg-sky-900/60 text-sky-300 border border-sky-500/50'
+                                            : 'bg-slate-800 text-slate-300 border border-slate-600'
+                                }`}
+                            >
+                                {isYearEnd
+                                    ? 'Chiusura 31 Dicembre'
+                                    : isMidMonthKegs
+                                        ? 'Solo Fusti Acciaio · Inframensile'
+                                        : `Inizio Mese (${currentMonthLabel})`}
+                            </span>
+                            <span className="text-slate-500">·</span>
+                            <span className="font-extrabold text-lg text-brew-accent">Controllo del {check.date}</span>
+                            <span className="text-slate-500">·</span>
+                            <span
+                                className={`text-xs font-semibold ${
+                                    isMidMonthKegs ? 'text-sky-300' : 'text-emerald-300'
+                                }`}
+                            >
+                                Vendite assegnate a: {attributedLabel}
+                            </span>
+                        </div>
 
-                    <div className="text-xs text-slate-400 mt-1.5 flex flex-wrap items-center gap-3 font-mono tabular-nums">
-                        <span>{activeRows.length} movimentazioni rilevate</span>
-                        {totalSoldUnits > 0 && (
-                            <span className="text-amber-300 font-semibold">· Vendite nette: {totalSoldUnits} pz</span>
-                        )}
-                        {totalResiUnits > 0 && (
-                            <span className="text-sky-300 font-semibold">· Resi fiere/conto vendita: +{totalResiUnits} pz</span>
-                        )}
-                        {totalScartiUnits > 0 && (
-                            <span className="text-rose-300 font-semibold">· Scarti rilevati: -{totalScartiUnits} pz</span>
-                        )}
+                        <div className="text-xs text-slate-400 mt-1.5 flex flex-wrap items-center gap-3 font-mono tabular-nums">
+                            <span>{activeRows.length} movimentazioni rilevate</span>
+                            {totalSoldUnits > 0 && (
+                                <span className="text-amber-300 font-semibold">· Vendite nette: {totalSoldUnits} pz</span>
+                            )}
+                            {totalResiUnits > 0 && (
+                                <span className="text-sky-300 font-semibold">· Resi fiere/conto vendita: +{totalResiUnits} pz</span>
+                            )}
+                            {totalScartiUnits > 0 && (
+                                <span className="text-rose-300 font-semibold">· Scarti rilevati: -{totalScartiUnits} pz</span>
+                            )}
+                        </div>
                     </div>
+                    <span className={`transform transition-transform text-2xl text-slate-400 self-end sm:self-auto ${isOpen ? 'rotate-180' : ''}`}>
+                        ▾
+                    </span>
+                </button>
+
+                <div className="flex items-center pr-3 border-l border-slate-800/80">
+                    <button
+                        type="button"
+                        onClick={() => onRequestDelete(check)}
+                        className="p-2.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 transition-colors"
+                        title="Elimina controllo errato e ripristina giacenze e parco fusti"
+                        aria-label={`Elimina controllo del ${check.date}`}
+                    >
+                        <TrashIcon className="w-5 h-5" />
+                    </button>
                 </div>
-                <span className={`transform transition-transform text-2xl text-slate-400 self-end sm:self-auto ${isOpen ? 'rotate-180' : ''}`}>
-                    ▾
-                </span>
-            </button>
+            </div>
 
             {isOpen && (
                 <div className="p-4 border-t border-slate-700/80 bg-brew-dark-secondary/40 space-y-3">
@@ -189,6 +234,7 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
     const [isAddReturnedLotModalOpen, setIsAddReturnedLotModalOpen] = useState(false);
     const [selectedZeroCandidateKey, setSelectedZeroCandidateKey] = useState('');
     const [returnedZeroQty, setReturnedZeroQty] = useState('1');
+    const [checkToDelete, setCheckToDelete] = useState<BeerInventoryCheck | null>(null);
 
     const [checkDateInput, setCheckDateInput] = useState<string>(() => {
         const today = new Date();
@@ -205,11 +251,12 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
             setPastChecks(
                 (data.BEER_INVENTORY_CHECKS || [])
                     .slice()
-                    .sort(
-                        (a, b) =>
+                    .sort((a, b) => {
+                        const diff =
                             new Date(b.date.split('/').reverse().join('-')).getTime() -
-                            new Date(a.date.split('/').reverse().join('-')).getTime()
-                    )
+                            new Date(a.date.split('/').reverse().join('-')).getTime();
+                        return diff !== 0 ? diff : b.id.localeCompare(a.id);
+                    })
             );
 
             const dualStock = computeDualLocationBeerStock(data);
@@ -369,6 +416,7 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
 
     const startNewCheck = (mode: InventoryCheckMode) => {
         setCheckMode(mode);
+        setLocationFilter('ALL');
         if (mode === 'YEAR_END_CLOSING') {
             setCheckDateInput(`${selectedYear}-12-31`);
         } else {
@@ -382,15 +430,33 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
         setView('check');
     };
 
+    const modeFilteredStock = useMemo(() => {
+        if (checkMode === 'MID_MONTH_KEGS') {
+            return stock.filter(item => parseSteelKegFormat(item.formato) !== null);
+        }
+        return stock;
+    }, [stock, checkMode]);
+
     const visibleStockRows = useMemo(() => {
-        if (locationFilter === 'ALL') return stock;
-        return stock.filter(s => (s.location || 'MAGAZZINO_CENTRALE') === locationFilter);
-    }, [stock, locationFilter]);
+        if (locationFilter === 'ALL') return modeFilteredStock;
+        return modeFilteredStock.filter(s => (s.location || 'MAGAZZINO_CENTRALE') === locationFilter);
+    }, [modeFilteredStock, locationFilter]);
+
+    const modeZeroStockCandidates = useMemo(() => {
+        if (checkMode === 'MID_MONTH_KEGS') {
+            return zeroStockCandidates.filter(c => parseSteelKegFormat(c.formato) !== null);
+        }
+        return zeroStockCandidates;
+    }, [zeroStockCandidates, checkMode]);
 
     const handleSaveCheck = async () => {
         const adjustments: BeerMovement[] = [];
         const kegSyncLogs: KegMovementLog[] = [];
         const isYearEnd = checkMode === 'YEAR_END_CLOSING';
+        const isMidMonthKegs = checkMode === 'MID_MONTH_KEGS';
+        const rowsToProcess = isMidMonthKegs
+            ? stock.filter(item => parseSteelKegFormat(item.formato) !== null)
+            : stock;
 
         let checkId: string;
         let formattedDate: string;
@@ -400,6 +466,14 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
             checkId = `INV_${selectedYear}_12_CHIUSURA`;
             formattedDate = `31/12/${selectedYear}`;
             salesAttributedDate = `31/12/${selectedYear}`;
+        } else if (isMidMonthKegs) {
+            const [invY, invM, invD] = checkDateInput.split('-').map(Number);
+            const mm = String(invM).padStart(2, '0');
+            const dd = String(invD).padStart(2, '0');
+            const uniqueSuffix = String(Date.now()).slice(-6);
+            checkId = `INV_KEGS_${invY}_${mm}_${dd}_${uniqueSuffix}`;
+            formattedDate = `${dd}/${mm}/${invY}`;
+            salesAttributedDate = formattedDate;
         } else {
             const [invY, invM, invD] = checkDateInput.split('-').map(Number);
             checkId = `INV_${invY}_${String(invM).padStart(2, '0')}`;
@@ -415,7 +489,7 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
         if (!data) return;
 
         const existingChecks = data.BEER_INVENTORY_CHECKS || [];
-        if (existingChecks.some(c => c.id === checkId)) {
+        if (!isMidMonthKegs && existingChecks.some(c => c.id === checkId)) {
             const confirmMsg = isYearEnd
                 ? `Esiste già un inventario di chiusura per l'anno ${selectedYear}. Vuoi sovrascriverlo?`
                 : `Esiste già un controllo inventariale per questo periodo (${checkId}). Vuoi sovrascriverlo?`;
@@ -425,7 +499,7 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
         const fleetCfg = data.KEG_FLEET_CONFIG || DEFAULT_KEG_FLEET_CONFIG;
         const checkItems: BeerInventoryCheckItem[] = [];
 
-        const hasAnyScarti = stock.some(item => (parseInt(scartiCounts[makeRowKey(item)] || '0', 10) || 0) > 0);
+        const hasAnyScarti = rowsToProcess.some(item => (parseInt(scartiCounts[makeRowKey(item)] || '0', 10) || 0) > 0);
         const existingWasteForCheck = (data.BEER_MOVEMENTS || []).find(
             m => m.relatedDocId === `INVENTORY_${checkId}` && m.type === 'WASTE' && m.ddtNumber && m.ddtSeqNumber
         );
@@ -446,7 +520,7 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
             }
         }
 
-        for (const item of stock) {
+        for (const item of rowsToProcess) {
             const loc: BeerStorageLocation = item.location || 'MAGAZZINO_CENTRALE';
             const key = makeRowKey(item);
             const physicalCountInput = parseInt(physicalCounts[key] || '0', 10) || 0;
@@ -606,6 +680,13 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                 `Inventario di Chiusura Fine Anno ${selectedYear} salvato! Vendite nette registrate su DICEMBRE e Parco Fusti sincronizzato.`,
                 'success'
             );
+        } else if (isMidMonthKegs) {
+            const [, invM] = checkDateInput.split('-').map(Number);
+            const currentMonthName = MONTH_NAMES_FULL[invM - 1] || '';
+            showToast(
+                `Controllo Fusti Acciaio del ${formattedDate} salvato! Vendite attribuite a ${currentMonthName} (Mese Corrente) e Parco Fusti riallineato.`,
+                'success'
+            );
         } else {
             const [invY, invM] = checkDateInput.split('-').map(Number);
             const prevMonthLastDay = new Date(invY, invM - 1, 0);
@@ -618,6 +699,29 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
         }
 
         setView('list');
+        onRefresh();
+        loadData();
+    };
+
+    const handleConfirmDeleteCheck = async () => {
+        if (!checkToDelete) return;
+        const targetId = checkToDelete.id;
+        const targetDate = checkToDelete.date;
+        const docRef = `INVENTORY_${targetId}`;
+
+        const data = await getBreweryData(selectedYear);
+        if (!data) return;
+
+        data.BEER_INVENTORY_CHECKS = (data.BEER_INVENTORY_CHECKS || []).filter(c => c.id !== targetId);
+        data.BEER_MOVEMENTS = (data.BEER_MOVEMENTS || []).filter(mov => mov.relatedDocId !== docRef);
+        data.KEG_LOGS = (data.KEG_LOGS || []).filter(k => k.relatedOrderId !== docRef);
+
+        await saveBreweryData(selectedYear, data);
+        setCheckToDelete(null);
+        showToast(
+            `Controllo del ${targetDate} eliminato: giacenze birra, vendite e movimenti Parco Fusti collegati sono stati ripristinati.`,
+            'success'
+        );
         onRefresh();
         loadData();
     };
@@ -644,7 +748,7 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                             Inventari Birra Confezionata — Anno {selectedYear}
                         </h2>
                         <p className="text-xs text-slate-400 mt-0.5">
-                            Conteggio doppio polo (Magazzino Centrale Vendita + Cella Birrificio), ricalibrazione resi da fiere/conto vendita, scarti separati e sincronizzazione Parco Fusti Inox.
+                            Conteggio mensile completo (M-1), controlli inframensili rapidi solo Fusti Acciaio (Mese Corrente) e sincronizzazione Parco Fusti Inox.
                         </p>
                     </div>
 
@@ -655,6 +759,15 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                         >
                             <PlusIcon className="w-4 h-4" />
                             <span>Controllo Ordinario Inizio Mese</span>
+                        </button>
+
+                        <button
+                            onClick={() => startNewCheck('MID_MONTH_KEGS')}
+                            className="flex items-center gap-2 bg-sky-600 hover:bg-sky-500 text-white font-extrabold py-2 px-3.5 rounded-lg shadow-md text-xs sm:text-sm border border-sky-400/60"
+                            title="Conta solo i fusti in acciaio pieni in cella per allineare subito i fusti presso i clienti nel mese corrente"
+                        >
+                            <PlusIcon className="w-4 h-4" />
+                            <span>Controllo Fusti Acciaio (Mese Corrente)</span>
                         </button>
 
                         <button
@@ -673,7 +786,11 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                 {pastChecks.length > 0 ? (
                     <div className="space-y-3">
                         {pastChecks.map(check => (
-                            <PastCheckItem key={check.id} check={check} />
+                            <PastCheckItem
+                                key={check.id}
+                                check={check}
+                                onRequestDelete={setCheckToDelete}
+                            />
                         ))}
                     </div>
                 ) : (
@@ -682,22 +799,75 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                             Nessun controllo inventariale salvato per l&apos;anno {selectedYear}.
                         </p>
                         <p className="text-xs mt-1">
-                            Avvia un controllo il primo lunedì del mese per contare entrambi i magazzini, registrare eventuali fusti rientrati da fiere/conto vendita e calcolare le vendite nette.
+                            Avvia un controllo il primo lunedì del mese per chiudere il mese precedente, oppure usa il Controllo Fusti Acciaio durante il mese per allineare il parco fusti in tempo reale.
                         </p>
                     </div>
+                )}
+
+                {checkToDelete && (
+                    <Modal
+                        title="Elimina Controllo Inventariale"
+                        isOpen={true}
+                        onClose={() => setCheckToDelete(null)}
+                        size="md"
+                    >
+                        <div className="space-y-4 text-sm text-slate-200">
+                            <p>
+                                Vuoi eliminare definitivamente il controllo del{' '}
+                                <strong className="text-brew-accent">{checkToDelete.date}</strong>?
+                            </p>
+                            <div className="p-3 rounded-lg bg-rose-950/40 border border-rose-700/60 text-xs text-rose-200 space-y-1">
+                                <p className="font-bold">Effetti del ripristino automatico:</p>
+                                <p>• Le giacenze teoriche di birra in cella e magazzino torneranno allo stato precedente a questo controllo.</p>
+                                <p>• Le vendite, gli eventuali resi/scarti e i movimenti del Parco Fusti Inox generati da questo controllo verranno rimossi.</p>
+                            </div>
+                            <div className="flex justify-end gap-3 pt-2">
+                                <button
+                                    type="button"
+                                    onClick={() => setCheckToDelete(null)}
+                                    className="px-4 py-2 bg-slate-600 hover:bg-slate-500 rounded font-semibold"
+                                >
+                                    Annulla
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={handleConfirmDeleteCheck}
+                                    className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded font-bold flex items-center gap-1.5"
+                                >
+                                    <TrashIcon className="w-4 h-4" />
+                                    Elimina e Ripristina
+                                </button>
+                            </div>
+                        </div>
+                    </Modal>
                 )}
             </div>
         );
     }
 
     const isYearEnd = checkMode === 'YEAR_END_CLOSING';
-    const [previewY, previewM] = checkDateInput.split('-').map(Number);
+    const isMidMonthKegs = checkMode === 'MID_MONTH_KEGS';
+    const [previewY, previewM, previewD] = checkDateInput.split('-').map(Number);
     const prevMonthDate = new Date(previewY, previewM - 1, 0);
     const currentMonthLabel = MONTH_NAMES_FULL[previewM - 1] || '';
     const previousMonthLabel = isYearEnd ? 'Dicembre' : (MONTH_NAMES_FULL[prevMonthDate.getMonth()] || '');
+    const attributedMonthLabel = isYearEnd
+        ? 'Dicembre'
+        : isMidMonthKegs
+            ? currentMonthLabel
+            : previousMonthLabel;
 
-    const centralCount = stock.filter(s => (s.location || 'MAGAZZINO_CENTRALE') === 'MAGAZZINO_CENTRALE').length;
-    const breweryCellarCount = stock.filter(s => s.location === 'CELLA_BIRRIFICIO').length;
+    const expectedPrevMonthClosingId = `INV_${previewY}_${String(previewM).padStart(2, '0')}`;
+    const showEarlyMonthClosingWarning =
+        isMidMonthKegs &&
+        previewD >= 1 &&
+        previewD <= 5 &&
+        !pastChecks.some(c => c.id === expectedPrevMonthClosingId);
+
+    const centralCount = modeFilteredStock.filter(
+        s => (s.location || 'MAGAZZINO_CENTRALE') === 'MAGAZZINO_CENTRALE'
+    ).length;
+    const breweryCellarCount = modeFilteredStock.filter(s => s.location === 'CELLA_BIRRIFICIO').length;
 
     return (
         <div className="bg-brew-dark-secondary p-4 rounded-xl shadow-lg space-y-4">
@@ -707,19 +877,27 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                     <h2 className="text-2xl font-black text-brew-accent">
                         {isYearEnd
                             ? `Inventario di Chiusura Fine Anno — 31/12/${selectedYear}`
-                            : `Controllo Inventario Inizio Mese (${currentMonthLabel})`}
+                            : isMidMonthKegs
+                                ? `Controllo Rapido Fusti Acciaio (${currentMonthLabel})`
+                                : `Controllo Inventario Inizio Mese (${currentMonthLabel})`}
                     </h2>
                     <p className="text-xs text-slate-300 mt-1">
                         Vendite nette del Magazzino Centrale attribuite a:{' '}
-                        <strong className="text-emerald-400">
-                            {isYearEnd ? 'DICEMBRE' : `${previousMonthLabel} (M-1)`}
+                        <strong className={isMidMonthKegs ? 'text-sky-400' : 'text-emerald-400'}>
+                            {isYearEnd
+                                ? 'DICEMBRE'
+                                : isMidMonthKegs
+                                    ? `${currentMonthLabel.toUpperCase()} (Mese Corrente)`
+                                    : `${previousMonthLabel} (M-1)`}
                         </strong>{' '}
-                        · I <strong>Resi Conto Vendita / Fiere</strong> ricaricano il magazzino e stornano i fusti rientrati non consumati · Gli <strong>Scarti</strong> vanno nel monte Litri Scartati.
+                        {isMidMonthKegs
+                            ? '· Filtro attivo solo su Fusti Acciaio (20L / 24L / 30L): bottiglie, lattine e Polykeg restano invariati.'
+                            : '· I Resi Conto Vendita / Fiere ricaricano il magazzino e stornano i fusti rientrati non consumati · Gli Scarti vanno nel monte Litri Scartati.'}
                     </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                    <div className="inline-flex rounded-lg bg-brew-dark-secondary p-1 border border-slate-700 text-xs">
+                    <div className="inline-flex flex-wrap rounded-lg bg-brew-dark-secondary p-1 border border-slate-700 text-xs">
                         <button
                             type="button"
                             onClick={() => {
@@ -728,10 +906,23 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                                 setCheckDateInput(today.toISOString().slice(0, 10));
                             }}
                             className={`px-2.5 py-1 rounded-md font-semibold ${
-                                !isYearEnd ? 'bg-brew-green text-white' : 'text-slate-400 hover:text-white'
+                                checkMode === 'START_OF_MONTH' ? 'bg-brew-green text-white' : 'text-slate-400 hover:text-white'
                             }`}
                         >
                             Inizio Mese (M-1)
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setCheckMode('MID_MONTH_KEGS');
+                                const today = new Date();
+                                setCheckDateInput(today.toISOString().slice(0, 10));
+                            }}
+                            className={`px-2.5 py-1 rounded-md font-semibold ${
+                                isMidMonthKegs ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
+                            }`}
+                        >
+                            Solo Fusti Acciaio (Mese)
                         </button>
                         <button
                             type="button"
@@ -760,6 +951,16 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                 </div>
             </div>
 
+            {showEarlyMonthClosingWarning && (
+                <div className="p-3 rounded-xl bg-amber-950/50 border border-amber-500/60 text-xs text-amber-200 flex items-start gap-2">
+                    <span className="font-black text-amber-400 text-sm">!</span>
+                    <span>
+                        <strong>Attenzione (primi giorni di {currentMonthLabel}):</strong> non risulta ancora salvato il{' '}
+                        <em>Controllo Ordinario Inizio Mese</em> per chiudere <strong>{previousMonthLabel}</strong>. Se questi fusti mancanti sono usciti a fine {previousMonthLabel}, esegui prima il Controllo Ordinario Inizio Mese.
+                    </span>
+                </div>
+            )}
+
             {/* Polo Filter + Add Returned Zero-Stock Lot Button */}
             <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-1 p-1 bg-brew-dark rounded-lg border border-slate-700">
@@ -772,7 +973,7 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                                 : 'text-slate-300 hover:text-white'
                         }`}
                     >
-                        Tutti i Magazzini ({stock.length})
+                        {isMidMonthKegs ? `Tutti i Fusti Acciaio (${modeFilteredStock.length})` : `Tutti i Magazzini (${modeFilteredStock.length})`}
                     </button>
                     <button
                         type="button"
@@ -798,18 +999,28 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                     </button>
                 </div>
 
-                {zeroStockCandidates.length > 0 && (
+                {modeZeroStockCandidates.length > 0 && (
                     <button
                         type="button"
                         onClick={() => setIsAddReturnedLotModalOpen(true)}
                         className="px-3 py-1.5 bg-sky-700 hover:bg-sky-600 text-white text-xs font-bold rounded-lg border border-sky-500 flex items-center gap-1.5"
-                        title="Usa questo pulsante se un lotto era andato a giacenza zero il mese scorso (es. fiera) e questo mese sono rientrati fusti pieni invenduti"
+                        title="Usa questo pulsante se un lotto era andato a giacenza zero (es. fiera) e sono rientrati fusti pieni invenduti"
                     >
                         <PlusIcon className="w-4 h-4" />
                         Rientro Fusti da Fiera su Lotto a Giacenza 0
                     </button>
                 )}
             </div>
+
+            {visibleStockRows.length === 0 && (
+                <div className="p-8 text-center text-slate-400 bg-brew-dark rounded-xl border border-slate-700">
+                    <p className="font-bold text-slate-300">
+                        {isMidMonthKegs
+                            ? 'Nessun fusto in acciaio (20L / 24L / 30L) presente in giacenza in questo filtro.'
+                            : 'Nessun articolo presente in giacenza in questo magazzino.'}
+                    </p>
+                </div>
+            )}
 
             {/* Card Conteggio Touch per Smartphone (< md) */}
             <div className="md:hidden space-y-3">
@@ -1063,7 +1274,7 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                                         ? `${netDifference} pz (${
                                               loc === 'CELLA_BIRRIFICIO'
                                                   ? 'Rettifica Cella'
-                                                  : `Vendita ${previousMonthLabel}`
+                                                  : `Vendita ${attributedMonthLabel}`
                                           })`
                                         : netDifference > 0
                                             ? `+${netDifference} pz (Eccedenza)`
@@ -1220,7 +1431,7 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                                                 ? `${netDifference} pz (${
                                                       loc === 'CELLA_BIRRIFICIO'
                                                           ? 'Rettifica Cella'
-                                                          : `Vendita ${previousMonthLabel}`
+                                                          : `Vendita ${attributedMonthLabel}`
                                                   })`
                                                 : netDifference > 0
                                                     ? `+${netDifference} pz (Eccedenza)`
@@ -1244,12 +1455,18 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                 <button
                     onClick={handleSaveCheck}
                     className={`w-full sm:w-auto min-h-[48px] px-6 py-3 rounded-lg font-black text-white text-sm sm:text-base shadow-xl ${
-                        isYearEnd ? 'bg-amber-600 hover:bg-amber-500' : 'bg-brew-green hover:bg-opacity-90'
+                        isYearEnd
+                            ? 'bg-amber-600 hover:bg-amber-500'
+                            : isMidMonthKegs
+                                ? 'bg-sky-600 hover:bg-sky-500'
+                                : 'bg-brew-green hover:bg-opacity-90'
                     }`}
                 >
                     {isYearEnd
                         ? 'Salva Chiusura Anno & Sincronizza Magazzini'
-                        : `Salva Controllo Ricalibrato (${previousMonthLabel} M-1)`}
+                        : isMidMonthKegs
+                            ? `Salva Controllo Fusti Acciaio (${currentMonthLabel})`
+                            : `Salva Controllo Ricalibrato (${previousMonthLabel} M-1)`}
                 </button>
             </div>
 
@@ -1263,7 +1480,7 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                 >
                     <div className="space-y-4 text-sm text-slate-200">
                         <p className="text-xs text-slate-300">
-                            Se nel conteggio del mese scorso tutti i fusti di un lotto erano fuori in conto vendita / fiera (portando la giacenza a 0) e alcuni sono rientrati pieni invenduti, selezionalo qui per reinserirlo in Magazzino Centrale e stornare automaticamente la vendita in eccesso.
+                            Se nel conteggio precedente tutti i fusti di un lotto erano fuori in conto vendita / fiera (portando la giacenza a 0) e alcuni sono rientrati pieni invenduti, selezionalo qui per reinserirlo in Magazzino Centrale e stornare automaticamente la vendita in eccesso.
                         </p>
                         <div>
                             <label className="block text-xs text-slate-400 mb-1">Seleziona Lotto & Formato *</label>
@@ -1273,7 +1490,7 @@ export const BeerInventoryView: React.FC<BeerInventoryViewProps> = ({ selectedYe
                                 className="w-full bg-brew-dark p-2 rounded border border-slate-600"
                             >
                                 <option value="">Seleziona lotto storico...</option>
-                                {zeroStockCandidates.map(c => {
+                                {modeZeroStockCandidates.map(c => {
                                     const k = `${c.cliente}|${c.nomeBirra}|${c.lotto}|${c.formato}`;
                                     return (
                                         <option key={k} value={k}>

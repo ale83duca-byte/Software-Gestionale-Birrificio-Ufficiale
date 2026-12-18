@@ -423,10 +423,10 @@ export interface BeerInventoryCheckItem {
 }
 
 export interface BeerInventoryCheck {
-    id: string; // e.g., 'INV_2024_07' o 'INV_2024_12_CHIUSURA'
+    id: string; // e.g., 'INV_2024_07', 'INV_2024_12_CHIUSURA' o 'INV_KEGS_2024_07_15_123456'
     date: string; // e.g., '01/07/2024'
     items: BeerInventoryCheckItem[];
-    checkType?: 'START_OF_MONTH' | 'YEAR_END_CLOSING';
+    checkType?: 'START_OF_MONTH' | 'YEAR_END_CLOSING' | 'MID_MONTH_KEGS';
 }
 
 export interface BeerLotStatusOverride {

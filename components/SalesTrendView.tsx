@@ -177,7 +177,11 @@ export const SalesTrendView: React.FC<SalesTrendViewProps> = ({ selectedYear }) 
         const getEffectiveDateStatic = (mov: BeerMovement): Date => {
             let d = parseDate(mov.data);
             if (mov.relatedDocId && mov.relatedDocId.startsWith('INVENTORY_INV_')) {
-                if (!mov.relatedDocId.includes('CHIUSURA') && !mov.relatedDocId.includes('END')) {
+                if (
+                    !mov.relatedDocId.includes('CHIUSURA') &&
+                    !mov.relatedDocId.includes('END') &&
+                    !mov.relatedDocId.startsWith('INVENTORY_INV_KEGS_')
+                ) {
                     const parts = mov.relatedDocId.replace('INVENTORY_INV_', '').split('_');
                     if (parts.length >= 2) {
                         const invYear = parseInt(parts[0], 10);
@@ -442,7 +446,11 @@ export const SalesTrendView: React.FC<SalesTrendViewProps> = ({ selectedYear }) 
         const getEffectiveMovementDate = (mov: BeerMovement): Date => {
             let d = parseDate(mov.data);
             if (mov.relatedDocId && mov.relatedDocId.startsWith('INVENTORY_INV_')) {
-                if (!mov.relatedDocId.includes('CHIUSURA') && !mov.relatedDocId.includes('END')) {
+                if (
+                    !mov.relatedDocId.includes('CHIUSURA') &&
+                    !mov.relatedDocId.includes('END') &&
+                    !mov.relatedDocId.startsWith('INVENTORY_INV_KEGS_')
+                ) {
                     const parts = mov.relatedDocId.replace('INVENTORY_INV_', '').split('_');
                     if (parts.length >= 2) {
                         const invYear = parseInt(parts[0], 10);
@@ -577,10 +585,14 @@ export const SalesTrendView: React.FC<SalesTrendViewProps> = ({ selectedYear }) 
         movementsToAnalyze.forEach(mov => {
             let d = parseDate(mov.data);
 
-            // Salvaguardia / Attribuzione vendite da inventario a M-1:
+            // Salvaguardia / Attribuzione vendite da inventario a M-1 (esclusi chiusura e controlli inframensili fusti acciaio):
             if (mov.relatedDocId && mov.relatedDocId.startsWith('INVENTORY_INV_')) {
-                if (mov.relatedDocId.includes('CHIUSURA') || mov.relatedDocId.includes('END')) {
-                    // Rimane a Dicembre (31/12)
+                if (
+                    mov.relatedDocId.includes('CHIUSURA') ||
+                    mov.relatedDocId.includes('END') ||
+                    mov.relatedDocId.startsWith('INVENTORY_INV_KEGS_')
+                ) {
+                    // Rimane nel mese reale del documento (31/12 per chiusura, data controllo per fusti inframensili)
                 } else {
                     const parts = mov.relatedDocId.replace('INVENTORY_INV_', '').split('_');
                     if (parts.length >= 2) {
