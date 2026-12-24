@@ -16,7 +16,7 @@ import { DatabaseView } from './components/DatabaseView';
 import { getYears as fetchYears, initializeCurrentYearData, getBreweryData, getAllBreweryData, checkAndProcessWarehouseStatus, checkLottoExists, importAllBreweryData } from './services/dataService';
 import { migrateFromLocalStorage, factoryReset } from './services/db';
 import { BrewPandaLogo } from './components/icons';
-import { excel } from './utils/excelExport';
+import { printYearEndReportPdf } from './utils/yearEndReportPdf';
 import type { WarehouseStatus, PlannedBrew } from './types';
 import { useToast } from './hooks/useToast';
 import { RightSidebar } from './components/RightSidebar';
@@ -248,7 +248,10 @@ export default function App() {
     const handleExportYear = async () => {
         const data = await getBreweryData(selectedYear);
         if (data) {
-           excel(data, selectedYear);
+            const prevYear = String(parseInt(selectedYear, 10) - 1);
+            const prevData = await getBreweryData(prevYear);
+            printYearEndReportPdf(data, selectedYear, prevData);
+            showToast(`Report PDF di chiusura ${selectedYear} pronto per stampa o salvataggio.`, 'info');
         } else {
             showToast(t('toast.noDataForYear', { year: selectedYear }), 'error');
         }

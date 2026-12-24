@@ -6,7 +6,7 @@ import {
   ArchiveBoxIcon,
   TruckIcon,
   BeakerIcon,
-  TableCellsIcon,
+  PrinterIcon,
   BrewPandaLogo,
   ArrowPathIcon,
   CylinderStackIcon,
@@ -221,7 +221,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               isAction={true}
             />
             <NavButton
-              icon={<TableCellsIcon />}
+              icon={<PrinterIcon className="text-amber-400" />}
               label={t('sidebar.exportYear')}
               isActive={false}
               onClick={() => runAndAutoCloseMobile(onExportYear)}

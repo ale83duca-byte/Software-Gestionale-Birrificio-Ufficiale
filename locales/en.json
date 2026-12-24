@@ -8,7 +8,7 @@
     "sidebar.warehouse": "Warehouse",
     "sidebar.loadGoods": "Load Goods",
     "sidebar.dischargeGoods": "General Discharge",
-    "sidebar.exportYear": "Export Year (Excel)",
+    "sidebar.exportYear": "Export Year (PDF)",
     "sidebar.exportAllData": "Export All Data",
     "sidebar.importData": "Import Data",
     "sidebar.refreshData": "Refresh Data",

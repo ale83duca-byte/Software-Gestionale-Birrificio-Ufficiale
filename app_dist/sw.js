@@ -90,7 +90,7 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "revision": "e5f6ddeb269318bbfaddac1e1bd9c751"
   }, {
     "url": "index.html",
-    "revision": "76db655ab635b77b5ee0c96139ae7282"
+    "revision": "2ef117bae08e3b64f54bc3701bf3a426"
   }, {
     "url": "favicon.ico",
     "revision": "0597005b3f3936efcaeba909c0fa80c9"
@@ -104,7 +104,7 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "url": "assets/brewpanda-main-Dkdab0LG.css",
     "revision": null
   }, {
-    "url": "assets/brewpanda-main-DJv7pS_v.js",
+    "url": "assets/brewpanda-main-CpNndCqZ.js",
     "revision": null
   }, {
     "url": "apple-touch-icon.png",

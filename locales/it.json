@@ -8,7 +8,7 @@
     "sidebar.warehouse": "Magazzino",
     "sidebar.loadGoods": "Carico Merce",
     "sidebar.dischargeGoods": "Scarico Merce Generico",
-    "sidebar.exportYear": "Export Excel Anno",
+    "sidebar.exportYear": "Export PDF Anno",
     "sidebar.exportAllData": "Esporta Tutti i Dati",
     "sidebar.importData": "Importa Dati",
     "sidebar.refreshData": "Aggiorna Dati",
