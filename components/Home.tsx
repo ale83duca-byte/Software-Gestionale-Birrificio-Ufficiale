@@ -18,7 +18,9 @@ interface HomeProps {
 }
 
 interface ProductionSummaryRow {
-    numeroProgressivo: number;
+    numeroProgressivo: number | null;
+    isCarriedOver?: boolean;
+    carriedOverFromYear?: string;
     dataProduzione: string;
     cliente: string;
     lotto: string;
@@ -113,7 +115,8 @@ export const Home: React.FC<HomeProps> = ({ warehouseStatus, selectedYear, onRef
                 }
             });
 
-            const processedData = sortedCotte.map((cotta, index): ProductionSummaryRow => {
+            let yearBrewCounter = 0;
+            const processedData = sortedCotte.map((cotta): ProductionSummaryRow => {
                 const relatedPackaging = (CONFEZIONAMENTO as PackagingData[]).filter(p => p.LOTTO_PROD === cotta.LOTTO);
                 
                 const litriConfezionati = relatedPackaging.reduce((sum, p) => sum + p.LITRI_TOT, 0);
@@ -153,8 +156,13 @@ export const Home: React.FC<HomeProps> = ({ warehouseStatus, selectedYear, onRef
                 const gasConfCalc = parseCounter(cotta.gasPackagingCounterCurrent) - parseCounter(cotta.gasPackagingCounterPrevious);
                 const gasTotale = gasCottaCalc + gasConfCalc;
 
+                const isCarriedOver = Boolean(cotta.isCarriedOver);
+                const numeroProgressivo = isCarriedOver ? null : ++yearBrewCounter;
+
                 return {
-                    numeroProgressivo: index + 1,
+                    numeroProgressivo,
+                    isCarriedOver,
+                    carriedOverFromYear: cotta.carriedOverFromYear,
                     dataProduzione: cotta.DATA_PROD,
                     cliente: cotta.CLIENTE,
                     lotto: cotta.LOTTO,
@@ -807,11 +815,35 @@ export const Home: React.FC<HomeProps> = ({ warehouseStatus, selectedYear, onRef
                         </thead>
                         <tbody>
                             {summaryData.map((row) => (
-                                <tr key={row.lotto} className="border-b border-slate-700 hover:bg-slate-600/50">
-                                    <td className="px-3 py-2 font-bold">{row.numeroProgressivo}</td>
+                                <tr
+                                    key={row.lotto}
+                                    className={`border-b border-slate-700 hover:bg-slate-600/50 ${row.isCarriedOver ? 'bg-amber-950/20' : ''}`}
+                                >
+                                    <td
+                                        className={`px-3 py-2 font-bold ${row.isCarriedOver ? 'text-amber-400/80 text-center' : ''}`}
+                                        title={
+                                            row.isCarriedOver
+                                                ? `Cotta riportata dall'anno ${row.carriedOverFromYear || 'precedente'} — non conteggiata nel progressivo ${selectedYear}`
+                                                : undefined
+                                        }
+                                    >
+                                        {row.numeroProgressivo !== null ? row.numeroProgressivo : '—'}
+                                    </td>
                                     <td className="px-3 py-2">{row.dataProduzione}</td>
                                     <td className="px-3 py-2">{row.cliente}</td>
-                                    <td className="px-3 py-2 font-semibold text-brew-accent">{row.lotto}</td>
+                                    <td className="px-3 py-2 font-semibold text-brew-accent">
+                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                            <span>{row.lotto}</span>
+                                            {row.isCarriedOver && (
+                                                <span
+                                                    className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-semibold leading-none whitespace-nowrap"
+                                                    title={`Cotta ancora in fermentatore dal ${row.carriedOverFromYear || 'anno precedente'}`}
+                                                >
+                                                    Riporto {row.carriedOverFromYear || ''}
+                                                </span>
+                                            )}
+                                        </div>
+                                    </td>
                                     <td className="px-3 py-2 text-right font-medium text-yellow-300">{row.litriContaMosto}</td>
                                     <td className="px-3 py-2 text-right font-medium text-purple-300">{row.plato}</td>
                                     <td className="px-3 py-2 text-right font-medium text-cyan-300">{row.gasUtilizzato}</td>
