@@ -90,7 +90,7 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "revision": "e5f6ddeb269318bbfaddac1e1bd9c751"
   }, {
     "url": "index.html",
-    "revision": "445337463fe74e6489c194b8d77c771e"
+    "revision": "b9f0878a1d116a086ef727b1ed420347"
   }, {
     "url": "favicon.ico",
     "revision": "0597005b3f3936efcaeba909c0fa80c9"
@@ -101,10 +101,25 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "url": "assets/chunk-workbox-window.prod.es5-BqEJf4Xk.js",
     "revision": null
   }, {
-    "url": "assets/brewpanda-main-D3Bb_WzD.css",
+    "url": "assets/brewpanda-main-B-_PCmp_.js",
     "revision": null
   }, {
-    "url": "assets/brewpanda-main-Bg4rc-SD.js",
+    "url": "assets/brewpanda-main-AC1fxl2X.css",
+    "revision": null
+  }, {
+    "url": "assets/aistudio/parco_fusti_2027_ab25beca.png",
+    "revision": null
+  }, {
+    "url": "assets/aistudio/parco_fusti_2026_b0371b6c.png",
+    "revision": null
+  }, {
+    "url": "assets/aistudio/gas_2026_83803326.png",
+    "revision": null
+  }, {
+    "url": "assets/aistudio/gas_2017_8d80843a.png",
+    "revision": null
+  }, {
+    "url": "assets/aistudio/Screenshot_2026-12-30_153741_731801a7.png",
     "revision": null
   }, {
     "url": "apple-touch-icon.png",

@@ -6,6 +6,7 @@ import {
     DEFAULT_GAS_TANK_CONFIG,
     getEffectiveGasTankConfig,
     getEffectiveTechGasConfig,
+    computeBrewGasMcForYearTank,
 } from '../services/dataService';
 import type {
     GasTankConfig,
@@ -35,17 +36,7 @@ const parseNumberSafe = (val: string | number | undefined): number => {
     return isFinite(parsed) ? parsed : 0;
 };
 
-const parseBrewGasMc = (cotta: BrewHeader): number => {
-    const directBrew = parseNumberSafe(cotta.GAS_COTTA);
-    const counterBrew = Math.max(0, parseNumberSafe(cotta.gasBrewCounterCurrent) - parseNumberSafe(cotta.gasBrewCounterPrevious));
-    const brewMc = directBrew > 0 ? directBrew : counterBrew;
-
-    const directPkg = parseNumberSafe(cotta.GAS_CONFEZIONAMENTO);
-    const counterPkg = Math.max(0, parseNumberSafe(cotta.gasPackagingCounterCurrent) - parseNumberSafe(cotta.gasPackagingCounterPrevious));
-    const pkgMc = directPkg > 0 ? directPkg : counterPkg;
-
-    return Math.max(0, brewMc + pkgMc);
-};
+const parseBrewGasMc = (cotta: BrewHeader): number => computeBrewGasMcForYearTank(cotta);
 
 const parseItalianOrIsoDate = (dateStr: string | undefined): Date => {
     if (!dateStr) return new Date(0);
@@ -160,13 +151,17 @@ export const GasTankView: React.FC<GasTankViewProps> = ({ selectedYear, onRefres
             const dMs = d.getTime();
             if (mc > 0) {
                 totalConsumedMcAllYear += mc;
-                brewsWithGasCount += 1;
-                if (calibrationMs <= 0 || dMs === 0 || dMs >= calibrationMs) {
+                if (!c.isCarriedOver) {
+                    brewsWithGasCount += 1;
+                }
+                if (calibrationMs <= 0 || dMs === 0 || c.isCarriedOver || dMs >= calibrationMs) {
                     consumedMcSinceCalibration += mc;
                 }
-                const m = d.getMonth();
-                if (m >= 0 && m < 12) {
-                    monthlyMc[m] += mc;
+                if (!c.isCarriedOver) {
+                    const m = d.getMonth();
+                    if (m >= 0 && m < 12) {
+                        monthlyMc[m] += mc;
+                    }
                 }
             }
             return {

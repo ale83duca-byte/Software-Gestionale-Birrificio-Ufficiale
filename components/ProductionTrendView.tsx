@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { getBreweryData, getAllBreweryData, isInternalOwner } from '../services/dataService';
+import { getBreweryData, getAllBreweryData, isInternalOwner, getInternalClientName } from '../services/dataService';
 import { addPlannedBrew } from '../services/calendarService';
+import { computeDualLocationBeerStock, computeCleanSalesAndWaste, getUnitLiters } from '../utils/beerStockEngine';
 import { useToast } from '../hooks/useToast';
-import { CONFIG_PACKAGING } from '../constants';
 import type { Cliente, Birra, BrewHeader, PackagingData, BeerMovement, BreweryData } from '../types';
 import { useTranslation } from '../i18n';
 import { 
@@ -40,19 +40,6 @@ const parseDate = (dateStr: string): Date => {
     return new Date();
 };
 
-const getLitersPerUnit = (format: string): number => {
-    const config = CONFIG_PACKAGING[format];
-    if (config) return config.litriUnit;
-    const lower = (format || '').toLowerCase();
-    if (lower.includes('20l') || lower.includes('20 lt') || lower.includes('20 l')) return 20;
-    if (lower.includes('30l') || lower.includes('30 lt') || lower.includes('30 l')) return 30;
-    if (lower.includes('24l') || lower.includes('24 lt') || lower.includes('24 l')) return 24;
-    if (lower.includes('33cl') || lower.includes('33 cl')) return 0.33;
-    if (lower.includes('50cl') || lower.includes('50 cl')) return 0.50;
-    if (lower.includes('75cl') || lower.includes('75 cl')) return 0.75;
-    return 1;
-};
-
 export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({ 
     selectedYear, 
     onExit,
@@ -68,7 +55,6 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
     const [birre, setBirre] = useState<Birra[]>([]);
     const [cotte, setCotte] = useState<BrewHeader[]>([]);
     const [packaging, setPackaging] = useState<PackagingData[]>([]);
-    const [movements, setMovements] = useState<BeerMovement[]>([]);
 
     // Dati anno precedente
     const prevYear = useMemo(() => (parseInt(selectedYear, 10) - 1).toString(), [selectedYear]);
@@ -82,15 +68,25 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
     const [generalMetricView, setGeneralMetricView] = useState<'liters' | 'batches' | 'both'>('both');
     const [prodCompTab, setProdCompTab] = useState<'months' | 'beers' | 'formats' | 'clients'>('months');
 
-    // Controlli modulo previsione
-    const [forecastMonthIdx, setForecastMonthIdx] = useState<number>(new Date().getMonth());
+    // Controlli modulo previsione (per anno futuro/appena aperto parte sempre da Gennaio)
+    const getDefaultForecastMonth = (yr: string) => {
+        const yNum = parseInt(yr, 10);
+        const now = new Date();
+        return yNum > now.getFullYear() ? 0 : (yNum === now.getFullYear() ? now.getMonth() : 0);
+    };
+    const [forecastMonthIdx, setForecastMonthIdx] = useState<number>(() => getDefaultForecastMonth(selectedYear));
     const [useSimulationMode, setUseSimulationMode] = useState<boolean>(false);
+    const [showCoveredBeers, setShowCoveredBeers] = useState<boolean>(true);
     const [planningModalItem, setPlanningModalItem] = useState<{
         clienteNome: string;
         birraNome: string;
         litri: number;
         suggestedDate: string;
     } | null>(null);
+
+    useEffect(() => {
+        setForecastMonthIdx(getDefaultForecastMonth(selectedYear));
+    }, [selectedYear]);
 
     const [isLoading, setIsLoading] = useState(true);
 
@@ -108,7 +104,6 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
                 setBirre(currentData.BIRRE || []);
                 setCotte(currentData.COTTE_HEAD || []);
                 setPackaging(currentData.CONFEZIONAMENTO || []);
-                setMovements(currentData.BEER_MOVEMENTS || []);
             } else {
                 setCurrentBreweryData(null);
             }
@@ -140,7 +135,7 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
         };
 
         const computeYearBuckets = (yData: BreweryData | null | undefined) => {
-            const yCotte = yData?.COTTE_HEAD || [];
+            const yCotte = (yData?.COTTE_HEAD || []).filter(c => !c.isCarriedOver);
             const yPkg = yData?.CONFEZIONAMENTO || [];
             let internalLiters = 0;
             let beerfirmLiters = 0;
@@ -211,7 +206,7 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
             return ownershipFilter === 'INTERNAL' ? isInt : !isInt;
         };
 
-        const filteredCotte = cotte.filter(c => matchesOwnership(c.CLIENTE, currentBreweryData));
+        const filteredCotte = cotte.filter(c => !c.isCarriedOver && matchesOwnership(c.CLIENTE, currentBreweryData));
         if (filteredCotte.length === 0) return null;
 
         const filteredLottoSet = new Set(filteredCotte.map(c => c.LOTTO));
@@ -343,9 +338,14 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
         const gasMcPerHl = totalYearLiters > 0 ? Math.round((totalGasMc / (totalYearLiters / 100)) * 100) / 100 : 0;
 
         // Serie storica Anno Precedente (YoY) per Mesi, Birre, Formati e Clienti
-        const prevCotte = (prevYearData?.COTTE_HEAD || []).filter(c => matchesOwnership(c.CLIENTE, prevYearData));
-        const prevLottoSet = new Set(prevCotte.map(c => c.LOTTO));
-        const prevPkg = (prevYearData?.CONFEZIONAMENTO || []).filter(p => prevLottoSet.has(p.LOTTO_PROD));
+        // Esclude eventuali cotte riportate (isCarriedOver) per evitare doppi conteggi produttivi;
+        // i formati confezionati includono tutto il confezionato nell'anno (anche da lotti riportati).
+        const prevCotte = (prevYearData?.COTTE_HEAD || []).filter(c => !c.isCarriedOver && matchesOwnership(c.CLIENTE, prevYearData));
+        const prevPkg = (prevYearData?.CONFEZIONAMENTO || []).filter(p => {
+            if (ownershipFilter === 'ALL') return true;
+            const ref = (prevYearData?.COTTE_HEAD || []).find(c => c.LOTTO === p.LOTTO_PROD);
+            return matchesOwnership(ref?.CLIENTE, prevYearData);
+        });
         const prevMonthlyLiters = Array(12).fill(0);
         const prevBeerMap: Record<string, number> = {};
         const prevClientMap: Record<string, number> = {};
@@ -372,7 +372,12 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
             if (c.NOME_BIRRA) currBeerMap[c.NOME_BIRRA] = (currBeerMap[c.NOME_BIRRA] || 0) + c.effectiveLiters;
             if (c.CLIENTE) currClientMap[c.CLIENTE] = (currClientMap[c.CLIENTE] || 0) + c.effectiveLiters;
         });
-        filteredPackaging.forEach(p => {
+        const allOwnershipPackaging = packaging.filter(p => {
+            if (ownershipFilter === 'ALL') return true;
+            const ref = cotte.find(c => c.LOTTO === p.LOTTO_PROD);
+            return matchesOwnership(ref?.CLIENTE, currentBreweryData);
+        });
+        allOwnershipPackaging.forEach(p => {
             if (p.FORMATO) currFormatMap[p.FORMATO] = (currFormatMap[p.FORMATO] || 0) + (p.LITRI_TOT || 0);
         });
 
@@ -415,6 +420,7 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
                 peakMonth = m;
             }
         });
+        const hasPeakMonth = peakMonth && peakMonth.totalLiters > 0;
 
         const filteredMonthDetails = selectedMonthFilter === 'ALL'
             ? monthlyStats.flatMap(m => m.details.map(d => ({ ...d, monthName: m.shortName })))
@@ -438,34 +444,85 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
             beerYoYRows,
             formatYoYRows,
             clientYoYRows,
-            peakMonth,
+            peakMonth: hasPeakMonth ? peakMonth : null,
             filteredMonthDetails
         };
     }, [cotte, packaging, selectedMonthFilter, prevYearData, ownershipFilter, currentBreweryData]);
 
     // =========================================================================
-    // 2. MOTORE DI PREVISIONE DI PRODUZIONE (LEAD-TIME & STORICO ANNO SCORSO)
+    // 2. MOTORE MRP PREVISIONE PRODUZIONE (SOLO BIRRIFICIO INTERNO + GIACENZA)
     // =========================================================================
     const forecastEngine = useMemo(() => {
-        // Se l'anno precedente non esiste e non siamo in simulazione, segnala assenza dati
         const activeDataSource = (hasPrevYearData && !useSimulationMode) ? 'PREV_YEAR' : 'SIMULATION';
-        const sourceCotte = activeDataSource === 'PREV_YEAR' ? (prevYearData?.COTTE_HEAD || []) : cotte;
-        const sourcePackaging = activeDataSource === 'PREV_YEAR' ? (prevYearData?.CONFEZIONAMENTO || []) : packaging;
-        const sourceMovements = activeDataSource === 'PREV_YEAR' ? (prevYearData?.BEER_MOVEMENTS || []) : movements;
+        const sourceData = activeDataSource === 'PREV_YEAR' ? prevYearData : currentBreweryData;
+        if (!sourceData) return null;
 
-        if (sourceCotte.length === 0) return null;
+        const parseNum = (v: string | number | undefined): number => {
+            if (typeof v === 'number') return isFinite(v) ? v : 0;
+            if (!v) return 0;
+            const n = parseFloat(String(v).replace(',', '.'));
+            return isFinite(n) ? n : 0;
+        };
 
-        // 1. Calcolo del Lead-Time / Lag di Cantina per ciascuna Birra
-        // Tempo medio in giorni tra cotta (DATA_PROD) e primo confezionamento (DATA)
-        const beerLagMap: Record<string, { days: number; lagMonths: number; sampleCount: number }> = {};
-        
-        sourceCotte.forEach(c => {
-            const beerName = (c.NOME_BIRRA || '').trim();
-            if (!beerName) return;
+        const getEffectiveSalesDate = (mov: BeerMovement): Date => {
+            let d = parseDate(mov.data);
+            if (mov.relatedDocId && mov.relatedDocId.startsWith('INVENTORY_INV_')) {
+                if (
+                    !mov.relatedDocId.includes('CHIUSURA') &&
+                    !mov.relatedDocId.includes('END') &&
+                    !mov.relatedDocId.startsWith('INVENTORY_INV_KEGS_')
+                ) {
+                    const parts = mov.relatedDocId.replace('INVENTORY_INV_', '').split('_');
+                    if (parts.length >= 2) {
+                        const invYear = parseInt(parts[0], 10);
+                        const invMonth = parseInt(parts[1], 10);
+                        if (d.getFullYear() === invYear && d.getMonth() === invMonth - 1) {
+                            d = new Date(invYear, invMonth - 1, 0);
+                        }
+                    }
+                }
+            }
+            return d;
+        };
+
+        const internalClientLabel = getInternalClientName(currentBreweryData || sourceData);
+
+        // Solo cotte e confezionamenti del BIRRIFICIO INTERNO (esclusi conto terzisti / BeerFirm e cotte riportate)
+        const sourceInternalCotte = (sourceData.COTTE_HEAD || []).filter(
+            c => !c.isCarriedOver && isInternalOwner(sourceData, c.CLIENTE)
+        );
+        const internalLottoSet = new Set(sourceInternalCotte.map(c => c.LOTTO));
+        const sourceInternalPackaging = (sourceData.CONFEZIONAMENTO || []).filter(p =>
+            internalLottoSet.has(p.LOTTO_PROD)
+        );
+
+        // Calcolo taglio medio reale delle cotte interne (non 1200 L fisso!)
+        const internalBatchSizes = sourceInternalCotte
+            .map(c => {
+                const pkgL = sourceInternalPackaging
+                    .filter(p => p.LOTTO_PROD === c.LOTTO)
+                    .reduce((s, p) => s + (p.LITRI_TOT || 0), 0);
+                return pkgL > 0 ? pkgL : parseNum(c.LITRI_FINALI);
+            })
+            .filter(v => v > 0);
+        const globalAvgInternalBatchLiters =
+            internalBatchSizes.length > 0
+                ? Math.round(internalBatchSizes.reduce((s, v) => s + v, 0) / internalBatchSizes.length)
+                : 600;
+
+        // 1. Lead-time cantina (giorni medi cotta -> primo confezionamento) e taglia media per birra interna
+        const beerLagMap: Record<
+            string,
+            { displayName: string; cliente: string; days: number; lagMonths: number; sampleCount: number; avgBatchLiters: number; batchSum: number; batchCount: number }
+        > = {};
+
+        sourceInternalCotte.forEach(c => {
+            const displayName = (c.NOME_BIRRA || '').trim();
+            if (!displayName) return;
+            const normKey = displayName.toUpperCase();
 
             const prodDate = parseDate(c.DATA_PROD);
-            const relatedPkg = sourcePackaging.filter(p => p.LOTTO_PROD === c.LOTTO);
-            
+            const relatedPkg = sourceInternalPackaging.filter(p => p.LOTTO_PROD === c.LOTTO);
             let daysDiff = 0;
             if (relatedPkg.length > 0) {
                 const dates = relatedPkg.map(p => parseDate(p.DATA).getTime()).filter(t => !isNaN(t));
@@ -474,126 +531,218 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
                     daysDiff = Math.round((firstPkgTime - prodDate.getTime()) / (1000 * 60 * 60 * 24));
                 }
             }
-
-            // Fallback intelligente su tipo fermentazione se non ancora confezionata
             if (daysDiff <= 0 || daysDiff > 120) {
-                const isBassa = c.TIPO_FERMENTAZIONE === 'BASSA' || beerName.toLowerCase().includes('pils') || beerName.toLowerCase().includes('lager');
+                const lower = displayName.toLowerCase();
+                const isBassa =
+                    c.TIPO_FERMENTAZIONE === 'BASSA' ||
+                    lower.includes('pils') ||
+                    lower.includes('lager') ||
+                    lower.includes('helles') ||
+                    lower.includes('marzen') ||
+                    lower.includes('bock');
                 const giorniPrevisti = parseInt(c.GIORNI_FERMENTAZIONE_PREVISTI || '0', 10);
-                daysDiff = giorniPrevisti > 0 ? giorniPrevisti : (isBassa ? 42 : 28);
+                daysDiff = giorniPrevisti > 0 ? giorniPrevisti : isBassa ? 42 : 28;
             }
 
-            if (!beerLagMap[beerName]) {
-                beerLagMap[beerName] = { days: daysDiff, lagMonths: 1, sampleCount: 1 };
+            const pkgL = relatedPkg.reduce((s, p) => s + (p.LITRI_TOT || 0), 0);
+            const batchL = pkgL > 0 ? pkgL : parseNum(c.LITRI_FINALI);
+
+            if (!beerLagMap[normKey]) {
+                beerLagMap[normKey] = {
+                    displayName,
+                    cliente: (c.CLIENTE || internalClientLabel).trim(),
+                    days: daysDiff,
+                    lagMonths: 1,
+                    sampleCount: 1,
+                    avgBatchLiters: batchL > 0 ? Math.round(batchL) : globalAvgInternalBatchLiters,
+                    batchSum: batchL > 0 ? batchL : 0,
+                    batchCount: batchL > 0 ? 1 : 0,
+                };
             } else {
-                beerLagMap[beerName].days = Math.round((beerLagMap[beerName].days * beerLagMap[beerName].sampleCount + daysDiff) / (beerLagMap[beerName].sampleCount + 1));
-                beerLagMap[beerName].sampleCount += 1;
+                const entry = beerLagMap[normKey];
+                entry.days = Math.round((entry.days * entry.sampleCount + daysDiff) / (entry.sampleCount + 1));
+                entry.sampleCount += 1;
+                if (batchL > 0) {
+                    entry.batchSum += batchL;
+                    entry.batchCount += 1;
+                    entry.avgBatchLiters = Math.round(entry.batchSum / entry.batchCount);
+                }
             }
         });
 
-        // Converti i giorni medi in mesi di anticipo (lagMonths)
-        Object.keys(beerLagMap).forEach(bName => {
-            const d = beerLagMap[bName].days;
-            // < 35 gg -> 1 mese di anticipo; 35-65 gg -> 2 mesi; >65 gg -> 3 mesi
-            const lagM = d <= 35 ? 1 : d <= 65 ? 2 : 3;
-            beerLagMap[bName].lagMonths = lagM;
+        Object.values(beerLagMap).forEach(entry => {
+            entry.lagMonths = entry.days <= 35 ? 1 : entry.days <= 65 ? 2 : 3;
         });
 
-        // 2. Mappatura Vendite Mensili per Birra e Formato
-        // Per ogni mese di vendita (0..11), quanti litri e quali formati sono stati venduti
-        interface MonthlyBeerSalesTarget {
-            cliente: string;
-            birra: string;
-            totalLiters: number;
-            formatsBreakdown: Record<string, { liters: number; units: number; pct: number }>;
-        }
+        // 2. Vendite NETTE mensili storiche del SOLO birrificio interno (al netto resi, esclusi scarti/BeerFirm, shift M-1 inventario)
+        const salesByMonthBeer: Record<string, number[]> = {};
+        const formatLitersByMonthBeer: Record<string, Record<number, Record<string, number>>> = {};
+        const annualFormatLitersByBeer: Record<string, Record<string, number>> = {};
+        const displayByNormBeer: Record<string, string> = {};
 
-        const salesByTargetMonth: Record<number, Record<string, MonthlyBeerSalesTarget>> = {};
-        for (let m = 0; m < 12; m++) salesByTargetMonth[m] = {};
+        const ensureBeerBucket = (normKey: string, displayName: string) => {
+            if (!displayByNormBeer[normKey]) displayByNormBeer[normKey] = displayName;
+            if (!salesByMonthBeer[normKey]) salesByMonthBeer[normKey] = Array(12).fill(0);
+            if (!formatLitersByMonthBeer[normKey]) formatLitersByMonthBeer[normKey] = {};
+            if (!annualFormatLitersByBeer[normKey]) annualFormatLitersByBeer[normKey] = {};
+        };
 
-        // Elabora movimenti di vendita reali (escludendo riallocazioni interne BeerFirm, trasferimenti celle, scarti e resi)
-        const internalTransferDocIds = new Set<string>(
-            sourceMovements.filter(m => m.type === 'PURCHASE' && m.relatedDocId).map(m => m.relatedDocId as string)
+        Object.entries(beerLagMap).forEach(([k, v]) => ensureBeerBucket(k, v.displayName));
+
+        const cleanSales = computeCleanSalesAndWaste(sourceData);
+        const internalSalesMovs = cleanSales.netSalesMovements.filter(m =>
+            isInternalOwner(sourceData, m.cliente)
         );
-        const salesMovements = sourceMovements.filter(
-            m =>
-                (m.type === 'SALE' || (m.type === 'ADJUSTMENT' && m.quantita < 0)) &&
-                !(m.relatedDocId && internalTransferDocIds.has(m.relatedDocId))
+        const internalReturnMovs = cleanSales.consignmentReturnMovements.filter(m =>
+            isInternalOwner(sourceData, m.cliente)
         );
-        
-        if (salesMovements.length > 0) {
-            salesMovements.forEach(sm => {
-                const d = parseDate(sm.data);
-                const month = d.getMonth();
-                const beerName = (sm.nomeBirra || '').trim();
-                const clientName = (sm.cliente || '').trim();
-                if (!beerName) return;
 
-                const key = `${clientName}|${beerName}`;
-                const units = Math.abs(sm.quantita) || 0;
-                const litersUnit = getLitersPerUnit(sm.formato);
-                const liters = Math.round(units * litersUnit);
+        let hasDirectSalesHistory = false;
+        if (internalSalesMovs.length > 0) {
+            hasDirectSalesHistory = true;
+            internalSalesMovs.forEach(sm => {
+                const name = (sm.nomeBirra || '').trim();
+                if (!name) return;
+                const normKey = name.toUpperCase();
+                ensureBeerBucket(normKey, name);
+                const mIdx = getEffectiveSalesDate(sm).getMonth();
+                if (mIdx < 0 || mIdx > 11) return;
+                const liters = Math.abs(sm.quantita) * getUnitLiters(sm.formato);
+                salesByMonthBeer[normKey][mIdx] += liters;
+                const fmt = (sm.formato || 'FUSTO ACCIAIO 20L').trim();
+                if (!formatLitersByMonthBeer[normKey][mIdx]) formatLitersByMonthBeer[normKey][mIdx] = {};
+                formatLitersByMonthBeer[normKey][mIdx][fmt] = (formatLitersByMonthBeer[normKey][mIdx][fmt] || 0) + liters;
+                annualFormatLitersByBeer[normKey][fmt] = (annualFormatLitersByBeer[normKey][fmt] || 0) + liters;
+            });
 
-                if (!salesByTargetMonth[month][key]) {
-                    salesByTargetMonth[month][key] = {
-                        cliente: clientName,
-                        birra: beerName,
-                        totalLiters: 0,
-                        formatsBreakdown: {}
-                    };
+            // Scala resi da conto vendita / fiera sul mese corrispondente
+            internalReturnMovs.forEach(rm => {
+                const name = (rm.nomeBirra || '').trim();
+                if (!name) return;
+                const normKey = name.toUpperCase();
+                if (!salesByMonthBeer[normKey]) return;
+                const mIdx = getEffectiveSalesDate(rm).getMonth();
+                if (mIdx < 0 || mIdx > 11) return;
+                const liters = Math.abs(rm.quantita) * getUnitLiters(rm.formato);
+                salesByMonthBeer[normKey][mIdx] = Math.max(0, salesByMonthBeer[normKey][mIdx] - liters);
+                const fmt = (rm.formato || '').trim();
+                if (fmt && formatLitersByMonthBeer[normKey][mIdx]?.[fmt]) {
+                    formatLitersByMonthBeer[normKey][mIdx][fmt] = Math.max(0, formatLitersByMonthBeer[normKey][mIdx][fmt] - liters);
                 }
-
-                salesByTargetMonth[month][key].totalLiters += liters;
-                const fmt = sm.formato || 'FUSTO ACCIAIO 20L';
-                if (!salesByTargetMonth[month][key].formatsBreakdown[fmt]) {
-                    salesByTargetMonth[month][key].formatsBreakdown[fmt] = { liters: 0, units: 0, pct: 0 };
+                if (fmt && annualFormatLitersByBeer[normKey]?.[fmt]) {
+                    annualFormatLitersByBeer[normKey][fmt] = Math.max(0, annualFormatLitersByBeer[normKey][fmt] - liters);
                 }
-                salesByTargetMonth[month][key].formatsBreakdown[fmt].liters += liters;
-                salesByTargetMonth[month][key].formatsBreakdown[fmt].units += units;
             });
         } else {
-            // Se non ci sono movimenti vendite diretti, usa il confezionamento o le cotte come riferimento di domanda
-            sourcePackaging.forEach(pkg => {
-                const d = parseDate(pkg.DATA);
-                const month = d.getMonth();
-                const cottaRef = sourceCotte.find(c => c.LOTTO === pkg.LOTTO_PROD);
-                const beerName = cottaRef?.NOME_BIRRA || 'Birra Artigianale';
-                const clientName = cottaRef?.CLIENTE || 'Cliente';
-                const key = `${clientName}|${beerName}`;
+            // Fallback se non esistono ancora movimenti di vendita: usa confezionamento interno
+            sourceInternalPackaging.forEach(pkg => {
+                const cottaRef = sourceInternalCotte.find(c => c.LOTTO === pkg.LOTTO_PROD);
+                const name = (cottaRef?.NOME_BIRRA || '').trim();
+                if (!name) return;
+                const normKey = name.toUpperCase();
+                ensureBeerBucket(normKey, name);
+                const mIdx = parseDate(pkg.DATA).getMonth();
+                if (mIdx < 0 || mIdx > 11) return;
                 const liters = pkg.LITRI_TOT || 0;
-
-                if (!salesByTargetMonth[month][key]) {
-                    salesByTargetMonth[month][key] = {
-                        cliente: clientName,
-                        birra: beerName,
-                        totalLiters: 0,
-                        formatsBreakdown: {}
-                    };
-                }
-
-                salesByTargetMonth[month][key].totalLiters += liters;
-                const fmt = pkg.FORMATO || 'FUSTO ACCIAIO 20L';
-                if (!salesByTargetMonth[month][key].formatsBreakdown[fmt]) {
-                    salesByTargetMonth[month][key].formatsBreakdown[fmt] = { liters: 0, units: 0, pct: 0 };
-                }
-                salesByTargetMonth[month][key].formatsBreakdown[fmt].liters += liters;
-                salesByTargetMonth[month][key].formatsBreakdown[fmt].units += (pkg.QTA_UNITA || 1);
+                salesByMonthBeer[normKey][mIdx] += liters;
+                const fmt = (pkg.FORMATO || 'FUSTO ACCIAIO 20L').trim();
+                if (!formatLitersByMonthBeer[normKey][mIdx]) formatLitersByMonthBeer[normKey][mIdx] = {};
+                formatLitersByMonthBeer[normKey][mIdx][fmt] = (formatLitersByMonthBeer[normKey][mIdx][fmt] || 0) + liters;
+                annualFormatLitersByBeer[normKey][fmt] = (annualFormatLitersByBeer[normKey][fmt] || 0) + liters;
             });
         }
 
-        // Calcola percentuali sui formati
-        for (let m = 0; m < 12; m++) {
-            Object.values(salesByTargetMonth[m]).forEach(item => {
-                if (item.totalLiters > 0) {
-                    Object.keys(item.formatsBreakdown).forEach(fmt => {
-                        item.formatsBreakdown[fmt].pct = Math.round((item.formatsBreakdown[fmt].liters / item.totalLiters) * 100);
-                    });
-                }
+        // 3. Giacenza REALE a terra (Centrale + Cella Birrificio) e birra attiva in fermentatore dell'anno selezionato
+        const stockPackagedByBeer: Record<string, number> = {};
+        const stockFormatsByBeer: Record<string, Record<string, { units: number; liters: number }>> = {};
+        if (currentBreweryData) {
+            const dualStock = computeDualLocationBeerStock(currentBreweryData);
+            dualStock.allPositiveStock.forEach(item => {
+                if (!isInternalOwner(currentBreweryData, item.cliente)) return;
+                const name = (item.nomeBirra || '').trim();
+                if (!name) return;
+                const normKey = name.toUpperCase();
+                ensureBeerBucket(normKey, name);
+                const liters = Math.max(0, item.quantita) * getUnitLiters(item.formato);
+                stockPackagedByBeer[normKey] = (stockPackagedByBeer[normKey] || 0) + liters;
+                if (!stockFormatsByBeer[normKey]) stockFormatsByBeer[normKey] = {};
+                const fmt = (item.formato || '').trim();
+                if (!stockFormatsByBeer[normKey][fmt]) stockFormatsByBeer[normKey][fmt] = { units: 0, liters: 0 };
+                stockFormatsByBeer[normKey][fmt].units += Math.round(item.quantita);
+                stockFormatsByBeer[normKey][fmt].liters += liters;
             });
         }
 
-        // 3. Backward-Shift: Mappatura dal Mese di Produzione al Mese di Vendita Futuro
-        // Per ogni mese di produzione P (0..11):
-        // Quale mese di vendita stiamo preparando? M = (P + lagMonths) % 12
+        // Birra interna ancora in fermentazione/maturazione (incluse cotte riportate dall'anno precedente!)
+        const cellarPipelineByBeer: Record<string, number> = {};
+        (currentBreweryData?.COTTE_HEAD || []).forEach(c => {
+            if (!isInternalOwner(currentBreweryData, c.CLIENTE)) return;
+            if (c.isCellarClosed || !(c.FERMENTATORE || '').trim()) return;
+            const name = (c.NOME_BIRRA || '').trim();
+            if (!name) return;
+            const normKey = name.toUpperCase();
+            ensureBeerBucket(normKey, name);
+            const alreadyPkg = (currentBreweryData?.CONFEZIONAMENTO || [])
+                .filter(p => p.LOTTO_PROD === c.LOTTO)
+                .reduce((s, p) => s + (p.LITRI_TOT || 0), 0);
+            const remLiters = Math.max(0, parseNum(c.LITRI_FINALI) - alreadyPkg);
+            if (remLiters > 0.5) {
+                cellarPipelineByBeer[normKey] = (cellarPipelineByBeer[normKey] || 0) + remLiters;
+            }
+        });
+
+        const totalInternalStockPackagedLiters = Math.round(
+            Object.values(stockPackagedByBeer).reduce((s, v) => s + v, 0)
+        );
+        const totalInternalCellarPipelineLiters = Math.round(
+            Object.values(cellarPipelineByBeer).reduce((s, v) => s + v, 0)
+        );
+
+        const allBeerKeys = Object.keys(displayByNormBeer).filter(k => {
+            const annualSales = (salesByMonthBeer[k] || []).reduce((s, v) => s + v, 0);
+            return annualSales > 0 || (stockPackagedByBeer[k] || 0) > 0 || (cellarPipelineByBeer[k] || 0) > 0;
+        });
+
+        if (allBeerKeys.length === 0 && sourceInternalCotte.length === 0) return null;
+
+        // 4. Simulazione MRP mensile a scorrimento (Gen -> Dic) partendo dalla giacenza reale
+        const now = new Date();
+        const selectedYearNum = parseInt(selectedYear, 10);
+        const startMonthIdx =
+            selectedYearNum > now.getFullYear() ? 0 : selectedYearNum === now.getFullYear() ? now.getMonth() : 0;
+
+        interface BeerForecastEntry {
+            cliente: string;
+            birra: string;
+            normKey: string;
+            lagDays: number;
+            lagMonths: number;
+            targetMonthName: string;
+            targetMonthIdx: number;
+            startingPackagedLiters: number;
+            startingCellarLiters: number;
+            stockEnteringProdMonth: number;
+            currentMonthDemand: number;
+            demandDuringLeadTime: number;
+            targetSalesLiters: number;
+            projectedBeforeTarget: number;
+            netShortfallLiters: number;
+            recommendedLiters: number;
+            plannedBatchVolumeLiters: number;
+            avgBatchLiters: number;
+            batches: number;
+            projectedAfterBrew: number;
+            immediateStockRisk: boolean;
+            immediateDeficitLiters: number;
+            status: 'DA_BRASSARE' | 'COPERTA';
+            formatsSuggestion: Array<{
+                formato: string;
+                liters: number;
+                units: number;
+                pct: number;
+            }>;
+        }
+
         interface MonthlyForecastResult {
             prodMonthIdx: number;
             prodMonthShort: string;
@@ -601,116 +750,171 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
             targetMonthIdx: number;
             targetMonthShort: string;
             targetMonthFull: string;
+            isPastMonth: boolean;
             recommendedBrewsLiters: number;
+            recommendedNetShortfallLiters: number;
             recommendedBatchesCount: number;
             targetSalesLiters: number;
-            beersToBrew: Array<{
-                cliente: string;
-                birra: string;
-                liters: number;
-                batches: number;
-                targetMonthName: string;
-                lagDays: number;
-                formatsSuggestion: Array<{
-                    formato: string;
-                    liters: number;
-                    units: number;
-                    pct: number;
-                }>;
-            }>;
+            beersToBrew: BeerForecastEntry[];
+            coveredBeers: BeerForecastEntry[];
         }
 
-        const monthlyForecast: MonthlyForecastResult[] = MONTH_SHORT.map((shortName, prodMonthIdx) => {
-            let recommendedBrewsLiters = 0;
-            let recommendedBatchesCount = 0;
-            let targetSalesLiters = 0;
-            const beersToBrew: MonthlyForecastResult['beersToBrew'] = [];
+        const monthlyForecast: MonthlyForecastResult[] = MONTH_SHORT.map((shortName, idx) => ({
+            prodMonthIdx: idx,
+            prodMonthShort: shortName,
+            prodMonthFull: MONTH_NAMES[idx],
+            targetMonthIdx: (idx + 1) % 12,
+            targetMonthShort: MONTH_SHORT[(idx + 1) % 12],
+            targetMonthFull: MONTH_NAMES[(idx + 1) % 12],
+            isPastMonth: idx < startMonthIdx,
+            recommendedBrewsLiters: 0,
+            recommendedNetShortfallLiters: 0,
+            recommendedBatchesCount: 0,
+            targetSalesLiters: 0,
+            beersToBrew: [],
+            coveredBeers: [],
+        }));
 
-            // Scorri tutte le birre prodotte dal birrificio
-            Object.keys(beerLagMap).forEach(bName => {
-                const lagInfo = beerLagMap[bName];
-                const targetM = (prodMonthIdx + lagInfo.lagMonths) % 12;
+        // Traccia saldo proiettato e arrivi cotte consigliate per ciascuna birra interna
+        allBeerKeys.forEach(normKey => {
+            const meta = beerLagMap[normKey];
+            const displayName = meta?.displayName || displayByNormBeer[normKey];
+            const cliente = meta?.cliente || internalClientLabel;
+            const lagDays = meta?.days ?? 30;
+            const lagMonths = meta?.lagMonths ?? (lagDays <= 35 ? 1 : lagDays <= 65 ? 2 : 3);
+            const avgBatchLiters = meta?.avgBatchLiters ?? globalAvgInternalBatchLiters;
 
-                // Cerca le vendite previste per questa birra nel mese target M
-                Object.values(salesByTargetMonth[targetM]).forEach(salesItem => {
-                    if (salesItem.birra.toLowerCase() === bName.toLowerCase() && salesItem.totalLiters > 0) {
-                        const neededLiters = salesItem.totalLiters;
-                        // Assumi dimensione media cotta (1.200 L di default o in base ai litri)
-                        const batches = Math.max(1, Math.round(neededLiters / 1200));
+            const demandByMonth = salesByMonthBeer[normKey] || Array(12).fill(0);
+            const startPkgLiters = Math.round(stockPackagedByBeer[normKey] || 0);
+            const startCellarLiters = Math.round(cellarPipelineByBeer[normKey] || 0);
 
-                        recommendedBrewsLiters += neededLiters;
-                        recommendedBatchesCount += batches;
-                        targetSalesLiters += salesItem.totalLiters;
+            const plannedArrivals = Array(16).fill(0);
+            let rollingStock = startPkgLiters + startCellarLiters;
 
-                        const formatsSuggestion = Object.entries(salesItem.formatsBreakdown)
-                            .map(([fmt, fData]) => ({
-                                formato: fmt,
-                                liters: fData.liters,
-                                units: fData.units,
-                                pct: fData.pct
-                            }))
-                            .sort((a, b) => b.liters - a.liters);
+            for (let prodM = startMonthIdx; prodM < 12; prodM++) {
+                const targetAbsM = prodM + lagMonths;
+                const targetMonthIdx = targetAbsM % 12;
+                const targetDemand = Math.round(demandByMonth[targetMonthIdx] || 0);
+                const currentMonthDemand = Math.round(demandByMonth[prodM] || 0);
 
-                        beersToBrew.push({
-                            cliente: salesItem.cliente,
-                            birra: salesItem.birra,
-                            liters: neededLiters,
-                            batches,
-                            targetMonthName: MONTH_NAMES[targetM],
-                            lagDays: lagInfo.days,
-                            formatsSuggestion
-                        });
-                    }
-                });
-            });
+                let demandDuringLeadTime = 0;
+                let arrivalsDuringLeadTime = 0;
+                for (let k = prodM; k < targetAbsM; k++) {
+                    demandDuringLeadTime += demandByMonth[k % 12] || 0;
+                    arrivalsDuringLeadTime += plannedArrivals[k] || 0;
+                }
 
-            // Se per questo mese non c'è una mappatura diretta, usa un fallback proporzionale sulle cotte storiche
-            if (beersToBrew.length === 0) {
-                const historicMonthCotte = sourceCotte.filter(c => parseDate(c.DATA_PROD).getMonth() === prodMonthIdx);
-                historicMonthCotte.forEach(c => {
-                    const ltr = parseFloat(c.LITRI_FINALI?.replace(',', '.') || '0') || 1200;
-                    recommendedBrewsLiters += ltr;
-                    recommendedBatchesCount += 1;
-                    beersToBrew.push({
-                        cliente: c.CLIENTE || 'Cliente',
-                        birra: c.NOME_BIRRA || 'Birra Artigianale',
-                        liters: ltr,
-                        batches: 1,
-                        targetMonthName: MONTH_NAMES[(prodMonthIdx + 1) % 12],
-                        lagDays: 30,
-                        formatsSuggestion: [
-                            { formato: 'FUSTO ACCIAIO 20L', liters: Math.round(ltr * 0.6), units: Math.round((ltr * 0.6) / 20), pct: 60 },
-                            { formato: 'BOTT. 33CL', liters: Math.round(ltr * 0.4), units: Math.round((ltr * 0.4) / 0.33), pct: 40 }
-                        ]
-                    });
-                });
+                const stockEnteringProdMonth = Math.round(rollingStock);
+                const availableThisMonth = stockEnteringProdMonth + (plannedArrivals[prodM] || 0);
+                const immediateDeficitLiters = Math.max(0, Math.round(currentMonthDemand - availableThisMonth));
+                const immediateStockRisk = currentMonthDemand > 0 && immediateDeficitLiters > 0;
+
+                const projectedBeforeTarget = Math.round(rollingStock + arrivalsDuringLeadTime - demandDuringLeadTime);
+                const netShortfallLiters = Math.max(0, Math.round(targetDemand - projectedBeforeTarget));
+
+                const shouldBrew = netShortfallLiters > 0;
+                const batches = shouldBrew ? Math.max(1, Math.ceil(netShortfallLiters / avgBatchLiters)) : 0;
+                const plannedBatchVolumeLiters = shouldBrew ? Math.round(batches * avgBatchLiters) : 0;
+                const projectedAfterBrew = projectedBeforeTarget - targetDemand + plannedBatchVolumeLiters;
+
+                if (shouldBrew) {
+                    plannedArrivals[targetAbsM] = (plannedArrivals[targetAbsM] || 0) + plannedBatchVolumeLiters;
+                }
+
+                // Ripartizione formati scalata sul volume reale della cotta consigliata (mix del mese target o annuale)
+                const rawMonthMix = formatLitersByMonthBeer[normKey]?.[targetMonthIdx] || {};
+                const rawMonthSum = Object.values(rawMonthMix).reduce((s, v) => s + v, 0);
+                const mixSource = rawMonthSum > 0 ? rawMonthMix : annualFormatLitersByBeer[normKey] || {};
+                const mixTotal = Object.values(mixSource).reduce((s, v) => s + v, 0);
+                const scaleTargetLiters = shouldBrew ? plannedBatchVolumeLiters : targetDemand;
+
+                const formatsSuggestion =
+                    mixTotal > 0 && scaleTargetLiters > 0
+                        ? Object.entries(mixSource)
+                              .filter(([, v]) => v > 0)
+                              .map(([fmt, v]) => {
+                                  const share = v / mixTotal;
+                                  const liters = Math.round(share * scaleTargetLiters);
+                                  const unitL = getUnitLiters(fmt);
+                                  return {
+                                      formato: fmt,
+                                      liters,
+                                      units: unitL > 0 ? Math.max(1, Math.round(liters / unitL)) : 0,
+                                      pct: Math.round(share * 100),
+                                  };
+                              })
+                              .sort((a, b) => b.liters - a.liters)
+                        : [];
+
+                const entry: BeerForecastEntry = {
+                    cliente,
+                    birra: displayName,
+                    normKey,
+                    lagDays,
+                    lagMonths,
+                    targetMonthName: MONTH_NAMES[targetMonthIdx],
+                    targetMonthIdx,
+                    startingPackagedLiters: startPkgLiters,
+                    startingCellarLiters: startCellarLiters,
+                    stockEnteringProdMonth,
+                    currentMonthDemand,
+                    demandDuringLeadTime: Math.round(demandDuringLeadTime),
+                    targetSalesLiters: targetDemand,
+                    projectedBeforeTarget,
+                    netShortfallLiters,
+                    recommendedLiters: netShortfallLiters,
+                    plannedBatchVolumeLiters,
+                    avgBatchLiters,
+                    batches,
+                    projectedAfterBrew: Math.round(projectedAfterBrew),
+                    immediateStockRisk,
+                    immediateDeficitLiters,
+                    status: shouldBrew ? 'DA_BRASSARE' : 'COPERTA',
+                    formatsSuggestion,
+                };
+
+                const bucket = monthlyForecast[prodM];
+                if (shouldBrew) {
+                    bucket.beersToBrew.push(entry);
+                    bucket.recommendedBrewsLiters += plannedBatchVolumeLiters;
+                    bucket.recommendedNetShortfallLiters += netShortfallLiters;
+                    bucket.recommendedBatchesCount += batches;
+                    bucket.targetSalesLiters += targetDemand;
+                } else if (targetDemand > 0 || startPkgLiters > 0 || startCellarLiters > 0) {
+                    bucket.coveredBeers.push(entry);
+                    bucket.targetSalesLiters += targetDemand;
+                }
+
+                // Avanza saldo al mese successivo
+                rollingStock = rollingStock + (plannedArrivals[prodM] || 0) - currentMonthDemand;
             }
+        });
 
-            const targetM = (prodMonthIdx + 1) % 12;
-
-            return {
-                prodMonthIdx,
-                prodMonthShort: shortName,
-                prodMonthFull: MONTH_NAMES[prodMonthIdx],
-                targetMonthIdx: targetM,
-                targetMonthShort: MONTH_SHORT[targetM],
-                targetMonthFull: MONTH_NAMES[targetM],
-                recommendedBrewsLiters: Math.round(recommendedBrewsLiters),
-                recommendedBatchesCount,
-                targetSalesLiters: Math.round(targetSalesLiters || recommendedBrewsLiters),
-                beersToBrew: beersToBrew.sort((a, b) => b.liters - a.liters)
-            };
+        monthlyForecast.forEach(m => {
+            m.beersToBrew.sort(
+                (a, b) =>
+                    Number(b.immediateStockRisk) - Number(a.immediateStockRisk) ||
+                    b.netShortfallLiters - a.netShortfallLiters
+            );
+            m.coveredBeers.sort((a, b) => b.targetSalesLiters - a.targetSalesLiters);
         });
 
         return {
             activeDataSource,
             hasPrevYearData,
+            hasDirectSalesHistory,
             prevYear,
+            internalClientLabel,
+            internalCotteCount: sourceInternalCotte.length,
+            globalAvgInternalBatchLiters,
+            totalInternalStockPackagedLiters,
+            totalInternalCellarPipelineLiters,
+            startMonthIdx,
             beerLagMap,
             monthlyForecast,
-            selectedMonthForecast: monthlyForecast[forecastMonthIdx] || monthlyForecast[0]
+            selectedMonthForecast: monthlyForecast[forecastMonthIdx] || monthlyForecast[0],
         };
-    }, [cotte, packaging, movements, prevYearData, hasPrevYearData, useSimulationMode, forecastMonthIdx, prevYear]);
+    }, [currentBreweryData, prevYearData, hasPrevYearData, useSimulationMode, forecastMonthIdx, prevYear, selectedYear]);
 
     // =========================================================================
     // 3. ANALISI SPECIFICA PER SINGOLO CLIENTE (QUANDO SELEZIONATO)
@@ -722,7 +926,7 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
         const clientName = clientObj?.nome;
         if (!clientName) return null;
 
-        const clientCotte = cotte.filter(c => c.CLIENTE === clientName);
+        const clientCotte = cotte.filter(c => !c.isCarriedOver && c.CLIENTE === clientName);
         if (clientCotte.length === 0) return null;
 
         const productionHistory = clientCotte.map(cotta => {
@@ -1148,10 +1352,16 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
                                 <div className="bg-brew-dark-secondary border border-slate-700 p-4 rounded-xl shadow-lg">
                                     <div className="text-slate-400 text-xs font-bold uppercase tracking-wider">Mese Più Produttivo</div>
                                     <div className="text-2xl font-black text-emerald-400 mt-1">
-                                        {generalAnalysis.peakMonth.monthFullName}
+                                        {generalAnalysis.peakMonth ? generalAnalysis.peakMonth.monthFullName : 'N/D'}
                                     </div>
                                     <p className="text-xs text-slate-300 mt-1.5">
-                                        <strong className="text-emerald-300">{generalAnalysis.peakMonth.totalLiters.toLocaleString('it-IT')} L</strong> in {generalAnalysis.peakMonth.totalBatches} cotte
+                                        {generalAnalysis.peakMonth ? (
+                                            <>
+                                                <strong className="text-emerald-300">{generalAnalysis.peakMonth.totalLiters.toLocaleString('it-IT')} L</strong> in {generalAnalysis.peakMonth.totalBatches} cotte
+                                            </>
+                                        ) : (
+                                            'Nessuna cotta svolta nell\'anno'
+                                        )}
                                     </p>
                                 </div>
 
@@ -1647,8 +1857,61 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
                             </div>
                         </div>
                     ) : (
-                        <div className="text-center py-16 bg-brew-dark-secondary rounded-xl border border-slate-700 shadow-lg">
-                            <p className="text-slate-400 text-lg">Nessuna cotta registrata per l'anno {selectedYear}.</p>
+                        <div className="space-y-4">
+                            {ownershipAndMultiYear.yearlyRows.length > 0 && (
+                                <div className="bg-brew-dark-secondary p-5 rounded-xl border border-indigo-500/50 shadow-xl space-y-3">
+                                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-700 pb-2.5">
+                                        <div>
+                                            <h2 className="text-lg font-black text-white">
+                                                Registro Pluriennale Produzione ({ownershipAndMultiYear.yearlyRows.map(r => r.year).join(' · ')})
+                                            </h2>
+                                            <p className="text-xs text-slate-400">
+                                                Le cotte riportate dall&apos;anno precedente in cantina non vengono riconteggiate come produzione {selectedYear}: si conteggiano solo i litri confezionati.
+                                            </p>
+                                        </div>
+                                    </div>
+                                    <div className="overflow-x-auto rounded-lg border border-slate-700">
+                                        <table className="w-full text-xs text-left text-slate-200 tabular-nums">
+                                            <thead className="bg-slate-800 uppercase text-[11px] text-slate-300">
+                                                <tr>
+                                                    <th className="px-3 py-2">Anno</th>
+                                                    <th className="px-3 py-2 text-right">Cotte Tot.</th>
+                                                    <th className="px-3 py-2 text-right">Interno</th>
+                                                    <th className="px-3 py-2 text-right">BeerFirm</th>
+                                                    <th className="px-3 py-2 text-right">Totale Prod.</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-slate-800 font-mono">
+                                                {ownershipAndMultiYear.yearlyRows.map(yr => (
+                                                    <tr key={yr.year} className={yr.isCurrent ? 'bg-indigo-950/40 font-bold' : ''}>
+                                                        <td className="px-3 py-2 text-white">
+                                                            {yr.year} {yr.isCurrent && <span className="ml-1 text-[10px] font-sans px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 font-black">ATTIVO</span>}
+                                                        </td>
+                                                        <td className="px-3 py-2 text-right text-slate-300">{yr.totalBatches}</td>
+                                                        <td className="px-3 py-2 text-right text-emerald-300">{yr.internalLiters.toLocaleString('it-IT')} L</td>
+                                                        <td className="px-3 py-2 text-right text-sky-300">{yr.beerfirmLiters.toLocaleString('it-IT')} L</td>
+                                                        <td className="px-3 py-2 text-right text-amber-300 font-bold">{yr.totalLiters.toLocaleString('it-IT')} L</td>
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            )}
+
+                            <div className="text-center py-12 bg-brew-dark-secondary rounded-xl border border-slate-700 shadow-lg space-y-2 px-4">
+                                <p className="text-slate-200 font-bold text-lg">
+                                    Nessuna nuova cotta prodotta nel {selectedYear}.
+                                </p>
+                                <p className="text-slate-400 text-xs max-w-xl mx-auto">
+                                    Le eventuali cotte ancora in fermentazione riportate dall&apos;anno {prevYear} non vengono conteggiate come produzione {selectedYear} per evitare doppi conteggi.
+                                    {packaging.length > 0 && (
+                                        <>
+                                            {' '}Risultano però registrati <strong className="text-emerald-300">{Math.round(packaging.reduce((s, p) => s + (p.LITRI_TOT || 0), 0)).toLocaleString('it-IT')} L confezionati</strong> in {selectedYear} (caricati in magazzino birra finita).
+                                        </>
+                                    )}
+                                </p>
+                            </div>
                         </div>
                     )
                 ) : (
@@ -1685,28 +1948,44 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
                                 </div>
                             </div>
                         ) : (
-                            <div className="bg-emerald-950/40 p-4 rounded-xl border border-emerald-600/70 shadow-lg flex items-center justify-between gap-3">
-                                <div className="flex items-center gap-2.5">
-                                    <span className="text-xl">✅</span>
-                                    <div>
-                                        <h4 className="font-extrabold text-sm text-emerald-300">
-                                            Storico Anno Precedente ({prevYear}) Connesso
+                            <div className="bg-emerald-950/40 p-4 rounded-xl border border-emerald-600/70 shadow-lg flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                                <div className="flex items-start gap-2.5">
+                                    <span className="text-xl mt-0.5">✅</span>
+                                    <div className="space-y-1">
+                                        <h4 className="font-extrabold text-sm text-emerald-300 flex items-center flex-wrap gap-2">
+                                            <span>Previsione Solo Birrificio Interno ({forecastEngine?.internalClientLabel || 'Centrale'})</span>
+                                            <span className="px-2 py-0.5 rounded bg-emerald-900/80 border border-emerald-500/50 text-[10px] text-emerald-100 uppercase">
+                                                Esclusi Conto Terzisti / BeerFirm
+                                            </span>
                                         </h4>
                                         <p className="text-xs text-slate-300">
-                                            Il motore calcola il fabbisogno reale basandosi sulle cotte e vendite registrate nel {prevYear}.
+                                            Incrocia le <strong>vendite nette {forecastEngine?.activeDataSource === 'PREV_YEAR' ? prevYear : selectedYear}</strong> (al netto resi e scarti), i <strong>tempi reali di cantina</strong> e la <strong>giacenza attuale a terra + fermentatori</strong>.
                                         </p>
+                                        {forecastEngine && (
+                                            <div className="flex flex-wrap gap-2 pt-1 text-[11px] font-mono">
+                                                <span className="px-2 py-0.5 rounded bg-slate-900/80 border border-slate-700 text-cyan-300">
+                                                    Stock a terra: {forecastEngine.totalInternalStockPackagedLiters.toLocaleString('it-IT')} L
+                                                </span>
+                                                <span className="px-2 py-0.5 rounded bg-slate-900/80 border border-slate-700 text-amber-300">
+                                                    In fermentatori: {forecastEngine.totalInternalCellarPipelineLiters.toLocaleString('it-IT')} L
+                                                </span>
+                                                <span className="px-2 py-0.5 rounded bg-slate-900/80 border border-slate-700 text-purple-300">
+                                                    Media cotta interna: ~{forecastEngine.globalAvgInternalBatchLiters.toLocaleString('it-IT')} L
+                                                </span>
+                                                <span className="px-2 py-0.5 rounded bg-slate-900/80 border border-slate-700 text-emerald-300">
+                                                    {forecastEngine.internalCotteCount} cotte interne analizzate
+                                                </span>
+                                            </div>
+                                        )}
                                     </div>
                                 </div>
-                                <div className="flex items-center gap-2 flex-wrap">
+                                <div className="flex items-center gap-2 flex-wrap self-start lg:self-center">
                                     <button
                                         onClick={() => setUseSimulationMode(!useSimulationMode)}
-                                        className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition-all border border-slate-600"
+                                        className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold transition-all border border-slate-600"
                                     >
-                                        {useSimulationMode ? "Passa a Storico Reale" : "Simula su Anno Corrente"}
+                                        {useSimulationMode ? `Usa Storico ${prevYear}` : `Simula su ${selectedYear}`}
                                     </button>
-                                    <span className="px-3 py-1 rounded-full bg-emerald-800 text-emerald-100 font-bold text-xs">
-                                        {prevYearData?.COTTE_HEAD?.length || 0} cotte storiche analizzate
-                                    </span>
                                 </div>
                             </div>
                         )}
@@ -1719,10 +1998,10 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
                                         <div>
                                             <h2 className="text-xl font-bold text-white flex items-center gap-2">
                                                 <span className="w-2.5 h-2.5 rounded-full bg-purple-400 inline-block"></span>
-                                                Piano Annuale di Previsione Cotte vs Vendite Stagionali
+                                                Piano Annuale Produzione Interna ({forecastEngine.internalClientLabel}) vs Vendite Target
                                             </h2>
                                             <p className="text-xs text-slate-400 mt-0.5">
-                                                Mostra mese per mese i litri da produrre in anticipo per coprire le vendite future dopo la maturazione in cantina
+                                                Calcolato mese per mese partendo da {MONTH_NAMES[forecastEngine.startMonthIdx]}: sottrae lo stock a terra, la birra in fermentazione e le cotte già pianificate nei mesi precedenti
                                             </p>
                                         </div>
                                     </div>
@@ -1763,7 +2042,7 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
 
                                                 <Bar 
                                                     dataKey="recommendedBrewsLiters" 
-                                                    name="Litri Consigliati da Brassare" 
+                                                    name="Litri Cotte Consigliate (al netto stock)" 
                                                     fill="#f59e0b" 
                                                     radius={[6, 6, 0, 0]}
                                                     cursor="pointer"
@@ -1786,7 +2065,7 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
 
                                                 <Bar 
                                                     dataKey="targetSalesLiters" 
-                                                    name="Vendite Future che andrà a coprire" 
+                                                    name="Vendite Storiche Target Coperte" 
                                                     fill="#0284c7" 
                                                     radius={[6, 6, 0, 0]}
                                                     cursor="pointer"
@@ -1802,108 +2081,191 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
                                         <div>
                                             <h3 className="text-lg font-black text-white flex items-center gap-2">
                                                 <span>📋</span>
-                                                <span>Consigli di Produzione per il Mese di {MONTH_NAMES[forecastMonthIdx]}</span>
+                                                <span>Consigli di Produzione Interna — {MONTH_NAMES[forecastMonthIdx]} {selectedYear}</span>
                                             </h3>
                                             <p className="text-xs text-slate-400 mt-0.5">
-                                                Cosa brassare questo mese e con quali formati confezionare per arrivare pronti alle vendite stagionali
+                                                Solo birre di {forecastEngine.internalClientLabel} · Bilancio tra vendite attese, tempi di cantina e inventario reale
                                             </p>
                                         </div>
 
-                                        {/* Barra di selezione rapida del mese */}
+                                        {/* Barra di selezione rapida del mese con contatore cotte */}
                                         <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-thin">
-                                            {MONTH_SHORT.map((name, idx) => (
+                                            {forecastEngine.monthlyForecast.map((mf, idx) => (
                                                 <button
-                                                    key={name}
+                                                    key={mf.prodMonthShort}
                                                     onClick={() => setForecastMonthIdx(idx)}
                                                     className={`px-2.5 py-1 rounded-md text-xs font-bold whitespace-nowrap transition-all ${
                                                         forecastMonthIdx === idx
                                                             ? 'bg-purple-600 text-white shadow'
-                                                            : 'bg-brew-dark text-slate-400 hover:text-white border border-slate-700'
+                                                            : mf.isPastMonth
+                                                            ? 'bg-slate-900/60 text-slate-500 border border-slate-800'
+                                                            : mf.recommendedBatchesCount > 0
+                                                            ? 'bg-amber-950/50 text-amber-300 border border-amber-600/50 hover:bg-amber-900/50'
+                                                            : 'bg-brew-dark text-emerald-300 border border-emerald-700/40 hover:text-white'
                                                     }`}
                                                 >
-                                                    {name}
+                                                    {mf.prodMonthShort}
+                                                    {!mf.isPastMonth && mf.recommendedBatchesCount > 0 ? ` (${mf.recommendedBatchesCount})` : ''}
                                                 </button>
                                             ))}
                                         </div>
                                     </div>
 
-                                    {/* Elenco Birre Consigliate per il Mese */}
-                                    {forecastEngine.selectedMonthForecast.beersToBrew.length === 0 ? (
-                                        <div className="text-center py-10 bg-brew-dark/50 rounded-xl border border-slate-800 text-slate-400">
-                                            <p className="font-bold">Nessun fabbisogno di brassaggio calcolato per questo mese.</p>
+                                    {/* Mini riepilogo KPI mese selezionato */}
+                                    {!forecastEngine.selectedMonthForecast.isPastMonth && (
+                                        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                                            <div className="p-3 rounded-lg bg-brew-dark border border-slate-700">
+                                                <div className="text-slate-400 uppercase font-bold text-[10px]">Cotte Consigliate</div>
+                                                <div className="text-2xl font-black text-purple-300 mt-0.5 tabular-nums">
+                                                    {forecastEngine.selectedMonthForecast.recommendedBatchesCount}
+                                                </div>
+                                            </div>
+                                            <div className="p-3 rounded-lg bg-brew-dark border border-slate-700">
+                                                <div className="text-slate-400 uppercase font-bold text-[10px]">Litri da Brassare</div>
+                                                <div className="text-2xl font-black text-amber-300 mt-0.5 tabular-nums">
+                                                    {forecastEngine.selectedMonthForecast.recommendedBrewsLiters.toLocaleString('it-IT')} L
+                                                </div>
+                                                <div className="text-[10px] text-slate-400">
+                                                    Fabbisogno netto: {forecastEngine.selectedMonthForecast.recommendedNetShortfallLiters.toLocaleString('it-IT')} L
+                                                </div>
+                                            </div>
+                                            <div className="p-3 rounded-lg bg-brew-dark border border-slate-700">
+                                                <div className="text-slate-400 uppercase font-bold text-[10px]">Vendite Target Coperte</div>
+                                                <div className="text-2xl font-black text-sky-300 mt-0.5 tabular-nums">
+                                                    {forecastEngine.selectedMonthForecast.targetSalesLiters.toLocaleString('it-IT')} L
+                                                </div>
+                                            </div>
+                                            <div className="p-3 rounded-lg bg-brew-dark border border-slate-700">
+                                                <div className="text-slate-400 uppercase font-bold text-[10px]">Birre già Coperte</div>
+                                                <div className="text-2xl font-black text-emerald-400 mt-0.5 tabular-nums">
+                                                    {forecastEngine.selectedMonthForecast.coveredBeers.length}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    {/* Elenco Birre Consigliate DA BRASSARE per il Mese */}
+                                    {forecastEngine.selectedMonthForecast.isPastMonth ? (
+                                        <div className="text-center py-8 bg-brew-dark/50 rounded-xl border border-slate-800 text-slate-400 text-sm">
+                                            Mese precedente a quello corrente: la simulazione parte da <strong>{MONTH_NAMES[forecastEngine.startMonthIdx]}</strong> utilizzando la giacenza reale attuale.
+                                        </div>
+                                    ) : forecastEngine.selectedMonthForecast.beersToBrew.length === 0 ? (
+                                        <div className="text-center py-8 bg-emerald-950/20 rounded-xl border border-emerald-700/40 text-emerald-200 space-y-1">
+                                            <p className="font-bold text-base">✅ Nessuna cotta necessaria a {MONTH_NAMES[forecastMonthIdx]}!</p>
+                                            <p className="text-xs text-slate-300">
+                                                Lo stock attuale a terra, la birra in fermentazione e le cotte consigliate nei mesi precedenti coprono già le vendite storiche attese.
+                                            </p>
                                         </div>
                                     ) : (
                                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                             {forecastEngine.selectedMonthForecast.beersToBrew.map((beerItem, bIdx) => (
                                                 <div 
-                                                    key={`${beerItem.cliente}_${beerItem.birra}_${bIdx}`}
-                                                    className="bg-brew-dark p-4 rounded-xl border-2 border-slate-700 hover:border-purple-500/60 shadow-lg space-y-3 transition-all"
+                                                    key={`${beerItem.normKey}_${bIdx}`}
+                                                    className={`bg-brew-dark p-4 rounded-xl border-2 shadow-lg space-y-3 transition-all ${
+                                                        beerItem.immediateStockRisk
+                                                            ? 'border-red-500/80 hover:border-red-400'
+                                                            : 'border-slate-700 hover:border-purple-500/60'
+                                                    }`}
                                                 >
                                                     <div className="flex items-start justify-between gap-2 border-b border-slate-700/60 pb-2.5">
                                                         <div>
-                                                            <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-slate-700 text-amber-300">
-                                                                {beerItem.cliente}
-                                                            </span>
+                                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                                                <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-emerald-900/70 border border-emerald-600/50 text-emerald-200">
+                                                                    {beerItem.cliente}
+                                                                </span>
+                                                                {beerItem.immediateStockRisk && (
+                                                                    <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-red-600 text-white animate-pulse">
+                                                                        Scorta Bassa Subito (-{beerItem.immediateDeficitLiters} L)
+                                                                    </span>
+                                                                )}
+                                                            </div>
                                                             <h4 className="text-lg font-black text-white mt-1">
                                                                 🍺 {beerItem.birra}
                                                             </h4>
                                                         </div>
                                                         <div className="text-right">
-                                                            <span className="px-2.5 py-1 rounded bg-purple-900/70 border border-purple-500/80 text-purple-200 font-black text-xs block">
+                                                            <span className="px-2.5 py-1 rounded bg-purple-900/70 border border-purple-500/80 text-purple-200 font-black text-xs block whitespace-nowrap">
                                                                 {beerItem.batches} {beerItem.batches === 1 ? 'cotta consigl.' : 'cotte consigl.'}
                                                             </span>
-                                                            <span className="text-xs font-extrabold text-amber-400 mt-1 block">
-                                                                ~{beerItem.liters.toLocaleString('it-IT')} L
+                                                            <span className="text-xs font-extrabold text-amber-400 mt-1 block tabular-nums">
+                                                                ~{beerItem.plannedBatchVolumeLiters.toLocaleString('it-IT')} L
+                                                            </span>
+                                                            <span className="text-[10px] text-slate-400 block tabular-nums">
+                                                                (netto: {beerItem.netShortfallLiters.toLocaleString('it-IT')} L)
                                                             </span>
                                                         </div>
                                                     </div>
 
-                                                    {/* Motivazione Lead-Time */}
-                                                    <div className="p-2 rounded-lg bg-slate-800/80 border border-slate-700 text-xs flex items-center justify-between text-slate-300">
-                                                        <span className="flex items-center gap-1.5">
-                                                            <span>⏱️</span>
-                                                            <span>Tempo di cantina stimato: <strong>{beerItem.lagDays} giorni</strong></span>
-                                                        </span>
-                                                        <span className="text-purple-300 font-bold">
-                                                            Target vendite: {beerItem.targetMonthName}
-                                                        </span>
+                                                    {/* Bilancio Stock Real-Time + Lead-Time */}
+                                                    <div className="grid grid-cols-2 gap-2 text-[11px] bg-slate-800/70 border border-slate-700 rounded-lg p-2.5">
+                                                        <div>
+                                                            <span className="text-slate-400 block">Stock a terra oggi</span>
+                                                            <strong className="text-cyan-300 font-mono tabular-nums">
+                                                                {beerItem.startingPackagedLiters.toLocaleString('it-IT')} L
+                                                            </strong>
+                                                        </div>
+                                                        <div>
+                                                            <span className="text-slate-400 block">In fermentazione</span>
+                                                            <strong className="text-amber-300 font-mono tabular-nums">
+                                                                {beerItem.startingCellarLiters.toLocaleString('it-IT')} L
+                                                            </strong>
+                                                        </div>
+                                                        <div>
+                                                            <span className="text-slate-400 block">Vendite {beerItem.targetMonthName} ({prevYear})</span>
+                                                            <strong className="text-sky-300 font-mono tabular-nums">
+                                                                {beerItem.targetSalesLiters.toLocaleString('it-IT')} L
+                                                            </strong>
+                                                        </div>
+                                                        <div>
+                                                            <span className="text-slate-400 block">Residuo stimato post-vendite</span>
+                                                            <strong className="text-emerald-300 font-mono tabular-nums">
+                                                                +{beerItem.projectedAfterBrew.toLocaleString('it-IT')} L
+                                                            </strong>
+                                                        </div>
+                                                        <div className="col-span-2 pt-1.5 mt-0.5 border-t border-slate-700/80 flex items-center justify-between text-slate-300">
+                                                            <span>⏱️ Cantina: <strong>{beerItem.lagDays} gg</strong> ({beerItem.lagMonths} {beerItem.lagMonths === 1 ? 'mese' : 'mesi'})</span>
+                                                            <span className="text-purple-300 font-semibold">
+                                                                Consumo attesa: {beerItem.demandDuringLeadTime.toLocaleString('it-IT')} L
+                                                            </span>
+                                                        </div>
                                                     </div>
 
-                                                    {/* Ripartizione Formati da Confezionare */}
-                                                    <div>
-                                                        <div className="text-[11px] font-bold uppercase text-slate-400 mb-1.5 flex items-center gap-1">
-                                                            <span>📦</span>
-                                                            <span>Ripartizione Formati Consigliata (per coprire le vendite):</span>
-                                                        </div>
-                                                        <div className="space-y-1.5">
-                                                            {beerItem.formatsSuggestion.map((f, fIdx) => (
-                                                                <div 
-                                                                    key={fIdx}
-                                                                    className="flex items-center justify-between p-2 rounded bg-brew-dark-secondary/60 text-xs border border-slate-800"
-                                                                >
-                                                                    <div className="flex items-center gap-2">
-                                                                        <span className="font-bold text-white">{f.formato}</span>
-                                                                        <span className="text-[10px] text-slate-400">({f.pct}% del volume)</span>
+                                                    {/* Ripartizione Formati da Confezionare (scalata sulla cotta consigliata) */}
+                                                    {beerItem.formatsSuggestion.length > 0 && (
+                                                        <div>
+                                                            <div className="text-[11px] font-bold uppercase text-slate-400 mb-1.5 flex items-center gap-1">
+                                                                <span>📦</span>
+                                                                <span>Formati consigliati (su ~{beerItem.plannedBatchVolumeLiters.toLocaleString('it-IT')} L):</span>
+                                                            </div>
+                                                            <div className="space-y-1.5">
+                                                                {beerItem.formatsSuggestion.map((f, fIdx) => (
+                                                                    <div 
+                                                                        key={fIdx}
+                                                                        className="flex items-center justify-between p-2 rounded bg-brew-dark-secondary/60 text-xs border border-slate-800"
+                                                                    >
+                                                                        <div className="flex items-center gap-2">
+                                                                            <span className="font-bold text-white">{f.formato}</span>
+                                                                            <span className="text-[10px] text-slate-400">({f.pct}%)</span>
+                                                                        </div>
+                                                                        <div className="font-mono text-emerald-400 font-bold tabular-nums">
+                                                                            {f.units} {f.formato.includes('BOTT') ? 'pz' : 'fusti'} (~{f.liters} L)
+                                                                        </div>
                                                                     </div>
-                                                                    <div className="font-mono text-emerald-400 font-bold">
-                                                                        {f.units} {f.formato.includes('BOTT') ? 'pz' : 'fusti'} (~{f.liters} L)
-                                                                    </div>
-                                                                </div>
-                                                            ))}
+                                                                ))}
+                                                            </div>
                                                         </div>
-                                                    </div>
+                                                    )}
 
                                                     {/* Azione: Pianifica a Calendario */}
                                                     <div className="pt-2 border-t border-slate-700/60 flex justify-end">
                                                         <button
                                                             onClick={() => {
-                                                                // Data suggerita: 15 del mese di produzione
                                                                 const dayStr = '15';
                                                                 const mStr = String(forecastMonthIdx + 1).padStart(2, '0');
                                                                 setPlanningModalItem({
                                                                     clienteNome: beerItem.cliente,
                                                                     birraNome: beerItem.birra,
-                                                                    litri: beerItem.liters,
+                                                                    litri: beerItem.plannedBatchVolumeLiters,
                                                                     suggestedDate: `${selectedYear}-${mStr}-${dayStr}`
                                                                 });
                                                             }}
@@ -1915,6 +2277,55 @@ export const ProductionTrendView: React.FC<ProductionTrendViewProps> = ({
                                                     </div>
                                                 </div>
                                             ))}
+                                        </div>
+                                    )}
+
+                                    {/* Sezione trasparente: Birre interne già coperte dallo stock attuale */}
+                                    {!forecastEngine.selectedMonthForecast.isPastMonth && forecastEngine.selectedMonthForecast.coveredBeers.length > 0 && (
+                                        <div className="pt-3 border-t border-slate-700/70 space-y-2.5">
+                                            <button
+                                                type="button"
+                                                onClick={() => setShowCoveredBeers(prev => !prev)}
+                                                className="text-xs font-bold text-emerald-300 hover:text-emerald-200 flex items-center gap-2"
+                                            >
+                                                <span>{showCoveredBeers ? '▾' : '▸'}</span>
+                                                <span>
+                                                    Birre interne già coperte dallo stock attuale ({forecastEngine.selectedMonthForecast.coveredBeers.length}) — Nessuna cotta richiesta a {MONTH_NAMES[forecastMonthIdx]}
+                                                </span>
+                                            </button>
+
+                                            {showCoveredBeers && (
+                                                <div className="overflow-x-auto rounded-lg border border-slate-800">
+                                                    <table className="w-full text-xs text-left text-slate-300 tabular-nums">
+                                                        <thead className="bg-slate-800/80 uppercase text-[10px] text-slate-400">
+                                                            <tr>
+                                                                <th className="px-3 py-2">Birra Interna</th>
+                                                                <th className="px-3 py-2 text-right">Stock Oggi</th>
+                                                                <th className="px-3 py-2 text-right">In Cantina</th>
+                                                                <th className="px-3 py-2 text-right">Vendite {MONTH_SHORT[forecastEngine.selectedMonthForecast.coveredBeers[0]?.targetMonthIdx ?? 0]}*</th>
+                                                                <th className="px-3 py-2 text-right">Stima Inizio Target</th>
+                                                                <th className="px-3 py-2 text-right">Residuo Post-Vendite</th>
+                                                                <th className="px-3 py-2 text-center">Cantina</th>
+                                                            </tr>
+                                                        </thead>
+                                                        <tbody className="divide-y divide-slate-800/70 font-mono">
+                                                            {forecastEngine.selectedMonthForecast.coveredBeers.map(cb => (
+                                                                <tr key={cb.normKey} className="hover:bg-slate-800/40">
+                                                                    <td className="px-3 py-1.5 font-sans font-semibold text-white">{cb.birra}</td>
+                                                                    <td className="px-3 py-1.5 text-right text-cyan-300">{cb.startingPackagedLiters.toLocaleString('it-IT')} L</td>
+                                                                    <td className="px-3 py-1.5 text-right text-amber-300">{cb.startingCellarLiters.toLocaleString('it-IT')} L</td>
+                                                                    <td className="px-3 py-1.5 text-right text-sky-300">
+                                                                        {cb.targetSalesLiters.toLocaleString('it-IT')} L <span className="text-[10px] text-slate-500 font-sans">({cb.targetMonthName.slice(0, 3)})</span>
+                                                                    </td>
+                                                                    <td className="px-3 py-1.5 text-right text-slate-200">{cb.projectedBeforeTarget.toLocaleString('it-IT')} L</td>
+                                                                    <td className="px-3 py-1.5 text-right text-emerald-400 font-bold">+{cb.projectedAfterBrew.toLocaleString('it-IT')} L</td>
+                                                                    <td className="px-3 py-1.5 text-center text-slate-400 font-sans">{cb.lagDays} gg</td>
+                                                                </tr>
+                                                            ))}
+                                                        </tbody>
+                                                    </table>
+                                                </div>
+                                            )}
                                         </div>
                                     )}
                                 </div>

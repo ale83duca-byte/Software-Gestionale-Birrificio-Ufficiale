@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { TrashIcon, XMarkIcon, CalendarDaysIcon, BellAlertIcon, FireIcon } from './icons';
-import { getBreweryData, deleteWarehouseItem, getEffectiveGasTankConfig, getEffectiveTechGasConfig } from '../services/dataService';
+import { getBreweryData, deleteWarehouseItem, getEffectiveGasTankConfig, getEffectiveTechGasConfig, computeBrewGasMcForYearTank } from '../services/dataService';
 import { getTodayReminders, toggleCalendarNote } from '../services/calendarService';
 import type { WarehouseStatus, Movement, PackagingData, RawWarehouseItem, TechGasCylinderItem } from '../types';
 import { InitialInventoryModal } from './InitialInventoryModal';
@@ -193,23 +193,12 @@ export const Home: React.FC<HomeProps> = ({ warehouseStatus, selectedYear, onRef
             const totalGasLoadedLiters = (gasCfg.litriInizialiAnno || 0) + gasRefills.reduce((s, r) => s + (r.litriScaricati || 0), 0);
             if (totalGasLoadedLiters > 0) {
                 const factor = gasCfg.fattoreConversioneLitriAMc > 0 ? gasCfg.fattoreConversioneLitriAMc : 0.26;
-                const parseNum = (v: string | number | undefined) => {
-                    if (typeof v === 'number') return v;
-                    if (!v) return 0;
-                    return parseFloat(String(v).replace(',', '.')) || 0;
-                };
                 const filteredCotteGas = COTTE_HEAD.filter(c => {
-                    if (taraturaTime === null) return true;
+                    if (taraturaTime === null || c.isCarriedOver) return true;
                     const d = parseItalianDate(c.DATA_PROD);
                     return d ? d.getTime() > taraturaTime : true;
                 });
-                const totalMcUsed = filteredCotteGas.reduce((acc, c) => {
-                    const directB = parseNum(c.GAS_COTTA);
-                    const cntB = Math.max(0, parseNum(c.gasBrewCounterCurrent) - parseNum(c.gasBrewCounterPrevious));
-                    const directP = parseNum(c.GAS_CONFEZIONAMENTO);
-                    const cntP = Math.max(0, parseNum(c.gasPackagingCounterCurrent) - parseNum(c.gasPackagingCounterPrevious));
-                    return acc + (directB > 0 ? directB : cntB) + (directP > 0 ? directP : cntP);
-                }, 0);
+                const totalMcUsed = filteredCotteGas.reduce((acc, c) => acc + computeBrewGasMcForYearTank(c), 0);
                 const remLiters = Math.max(0, totalGasLoadedLiters - totalMcUsed / factor);
                 const usableMax = Math.max(1, gasCfg.capacitaTotaleLitri * (gasCfg.percentualeRiempimentoMax / 100));
                 const pct = (remLiters / usableMax) * 100;

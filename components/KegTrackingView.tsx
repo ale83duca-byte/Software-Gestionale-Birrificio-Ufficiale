@@ -3,8 +3,13 @@ import {
     getBreweryData,
     saveBreweryData,
     DEFAULT_KEG_FLEET_CONFIG,
-    parseSteelKegFormat,
+    realignKegCarryoverFromPrevYear,
 } from '../services/dataService';
+import {
+    computeSteelKegFleetState,
+    STEEL_KEG_FORMATS,
+    parseKegDateToMs,
+} from '../utils/kegFleetEngine';
 import type {
     BreweryData,
     KegFleetConfigItem,
@@ -20,27 +25,8 @@ interface KegTrackingViewProps {
     onRefresh?: () => void;
 }
 
-const STEEL_FORMATS: KegFleetFormat[] = [
-    'FUSTO ACCIAIO 20L',
-    'FUSTO ACCIAIO 24L',
-    'FUSTO ACCIAIO 30L',
-];
-
-const parseItDateToMs = (dateStr: string): number | null => {
-    if (!dateStr) return null;
-    if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-        const ms = new Date(dateStr).getTime();
-        return isNaN(ms) ? null : ms;
-    }
-    const parts = dateStr.split('/');
-    if (parts.length === 3) {
-        const [d, m, y] = parts.map(Number);
-        if (!isNaN(d) && !isNaN(m) && !isNaN(y)) {
-            return new Date(y, m - 1, d).getTime();
-        }
-    }
-    return null;
-};
+const STEEL_FORMATS: KegFleetFormat[] = STEEL_KEG_FORMATS;
+const parseItDateToMs = parseKegDateToMs;
 
 const isoToItDate = (iso: string): string => {
     if (!iso) return new Date().toLocaleDateString('it-IT');
@@ -77,9 +63,15 @@ export const KegTrackingView: React.FC<KegTrackingViewProps> = ({ selectedYear, 
     const [movDateIso, setMovDateIso] = useState<string>(() => new Date().toISOString().slice(0, 10));
     const [movNote, setMovNote] = useState<string>('');
     const [showWorkflowGuide, setShowWorkflowGuide] = useState<boolean>(false);
+    const [hasPrevYearData, setHasPrevYearData] = useState<boolean>(false);
+    const prevYear = useMemo(() => String(parseInt(selectedYear, 10) - 1), [selectedYear]);
 
     const loadData = useCallback(async () => {
-        const data = await getBreweryData(selectedYear);
+        const [data, prevData] = await Promise.all([
+            getBreweryData(selectedYear),
+            getBreweryData(prevYear),
+        ]);
+        setHasPrevYearData(Boolean(prevData && ((prevData.KEG_LOGS?.length || 0) > 0 || (prevData.KEG_FLEET_CONFIG?.some(k => k.dotazioneTotale > 0)))));
         if (data) {
             setBreweryData(data);
             const savedCfg =
@@ -93,11 +85,30 @@ export const KegTrackingView: React.FC<KegTrackingViewProps> = ({ selectedYear, 
             });
             setFleetDraft(normalized);
         }
-    }, [selectedYear]);
+    }, [selectedYear, prevYear]);
 
     useEffect(() => {
         loadData();
     }, [loadData]);
+
+    const handleRealignFromPrevYear = async () => {
+        if (!window.confirm(
+            `Vuoi riallineare i saldi iniziali fusti al 01/01/${selectedYear} sulla base della chiusura reale del ${prevYear}?\n\nVerranno sostituiti solo i saldi di apertura riportati (KEG_CARRY_*), preservando tutti gli eventuali movimenti registrati nel ${selectedYear}.`
+        )) {
+            return;
+        }
+        const res = await realignKegCarryoverFromPrevYear(selectedYear);
+        if (!res) {
+            showToast(`Dati anno ${prevYear} non trovati per il riallineamento.`, 'error');
+            return;
+        }
+        await loadData();
+        showToast(
+            `Parco fusti riallineato da ${res.prevYear}! Riportati ${res.outCount} fusti presso clienti e ${res.dirtyCount} vuoti sporchi.`,
+            'success'
+        );
+        onRefresh?.();
+    };
 
     const handleSaveFleetConfig = async () => {
         if (!breweryData) return;
@@ -122,135 +133,16 @@ export const KegTrackingView: React.FC<KegTrackingViewProps> = ({ selectedYear, 
         const cfgByFormat = new Map<KegFleetFormat, KegFleetConfigItem>();
         fleetDraft.forEach(c => cfgByFormat.set(c.formato, c));
 
-        // 1. Full kegs currently in Cold Room (Pieni in Cella)
-        const lotFormatStock = new Map<string, { formato: KegFleetFormat; qty: number }>();
-        if (breweryData) {
-            (breweryData.BEER_WAREHOUSE_INITIAL || []).forEach(item => {
-                const kf = parseSteelKegFormat(item.formato);
-                if (!kf) return;
-                const key = `${item.lotto}|${kf}`;
-                const cur = lotFormatStock.get(key) || { formato: kf, qty: 0 };
-                cur.qty += item.quantita;
-                lotFormatStock.set(key, cur);
-            });
-            (breweryData.CONFEZIONAMENTO || []).forEach(pkg => {
-                const kf = parseSteelKegFormat(pkg.FORMATO);
-                if (!kf) return;
-                const key = `${pkg.LOTTO_PROD}|${kf}`;
-                const cur = lotFormatStock.get(key) || { formato: kf, qty: 0 };
-                cur.qty += pkg.QTA_UNITA;
-                lotFormatStock.set(key, cur);
-            });
-            (breweryData.BEER_MOVEMENTS || []).forEach(mov => {
-                const kf = parseSteelKegFormat(mov.formato);
-                if (!kf) return;
-                const key = `${mov.lotto}|${kf}`;
-                const cur = lotFormatStock.get(key) || { formato: kf, qty: 0 };
-                cur.qty += mov.quantita;
-                lotFormatStock.set(key, cur);
-            });
-        }
-
-        const fullInCellar: Record<KegFleetFormat, number> = {
-            'FUSTO ACCIAIO 20L': 0,
-            'FUSTO ACCIAIO 24L': 0,
-            'FUSTO ACCIAIO 30L': 0,
-        };
-        lotFormatStock.forEach(({ formato, qty }) => {
-            if (qty > 0) fullInCellar[formato] += qty;
-        });
-
-        // 2. Process KEG_LOGS chronologically for customer FIFO queues + wash cycles
-        const logs = [...(breweryData?.KEG_LOGS || [])];
-        logs.sort((a, b) => (parseItDateToMs(a.data) || 0) - (parseItDateToMs(b.data) || 0));
-
-        // Per normalized(client)+format FIFO queue of open deliveries: Array<{ date: string; ms: number; qty: number }>
-        const clientQueues = new Map<string, Array<{ date: string; ms: number; qty: number }>>();
-        const displayClientByKey = new Map<string, string>();
-        const sporchiCount: Record<KegFleetFormat, number> = {
-            'FUSTO ACCIAIO 20L': 0,
-            'FUSTO ACCIAIO 24L': 0,
-            'FUSTO ACCIAIO 30L': 0,
-        };
-        const washedTotal: Record<KegFleetFormat, number> = {
-            'FUSTO ACCIAIO 20L': 0,
-            'FUSTO ACCIAIO 24L': 0,
-            'FUSTO ACCIAIO 30L': 0,
-        };
-        const fleetAdjTotal: Record<KegFleetFormat, number> = {
-            'FUSTO ACCIAIO 20L': 0,
-            'FUSTO ACCIAIO 24L': 0,
-            'FUSTO ACCIAIO 30L': 0,
-        };
-
-        const deductFromQueue = (queueKey: string, amount: number): number => {
-            if (amount <= 0) return 0;
-            const q = clientQueues.get(queueKey);
-            if (!q || q.length === 0) return amount;
-            let rem = amount;
-            while (rem > 0 && q.length > 0) {
-                if (q[0].qty <= rem) {
-                    rem -= q[0].qty;
-                    q.shift();
-                } else {
-                    q[0].qty -= rem;
-                    rem = 0;
-                }
-            }
-            clientQueues.set(queueKey, q);
-            return rem;
-        };
-
-        logs.forEach(log => {
-            const fmt = log.formato;
-            if (!STEEL_FORMATS.includes(fmt)) return;
-
-            if (log.tipo === 'CONSEGNA_CLIENTE' && log.cliente && log.quantita > 0) {
-                const trimmed = log.cliente.trim();
-                const normClient = trimmed.toUpperCase();
-                const key = `${normClient}|${fmt}`;
-                if (!displayClientByKey.has(key)) displayClientByKey.set(key, trimmed);
-                const q = clientQueues.get(key) || [];
-                q.push({
-                    date: log.data,
-                    ms: parseItDateToMs(log.data) || Date.now(),
-                    qty: log.quantita,
-                });
-                clientQueues.set(key, q);
-            } else if (log.tipo === 'RIENTRO_VUOTO' && log.quantita > 0) {
-                // Il rientro vuoto sporco incrementa i vuoti sporchi e scala i fusti fuori "Presso Clienti"
-                sporchiCount[fmt] += log.quantita;
-                let toDeduct = log.quantita;
-
-                if (log.cliente && log.cliente.trim()) {
-                    const targetKey = `${log.cliente.trim().toUpperCase()}|${fmt}`;
-                    toDeduct = deductFromQueue(targetKey, toDeduct);
-                }
-
-                // Fallback 1: scala da "CLIENTI VARI / CONTO VENDITA" (fusti usciti per differenze inventariali)
-                if (toDeduct > 0) {
-                    toDeduct = deductFromQueue(`CLIENTI VARI / CONTO VENDITA|${fmt}`, toDeduct);
-                }
-
-                // Fallback 2: scala FIFO dalle eventuali code clienti residue per quel formato
-                if (toDeduct > 0) {
-                    const openKeysForFmt = Array.from(clientQueues.entries())
-                        .filter(([k, q]) => k.endsWith(`|${fmt}`) && q.length > 0)
-                        .sort((a, b) => (a[1][0]?.ms || 0) - (b[1][0]?.ms || 0))
-                        .map(([k]) => k);
-                    for (const k of openKeysForFmt) {
-                        if (toDeduct <= 0) break;
-                        toDeduct = deductFromQueue(k, toDeduct);
-                    }
-                }
-            } else if (log.tipo === 'LAVAGGIO_SANIFICAZIONE' && log.quantita > 0) {
-                // Il lavaggio scala i vuoti sporchi e libera fusti nei Vuoti Lavati Pronti
-                washedTotal[fmt] += log.quantita;
-                sporchiCount[fmt] = Math.max(0, sporchiCount[fmt] - log.quantita);
-            } else if (log.tipo === 'RETTIFICA_PARCO') {
-                fleetAdjTotal[fmt] += log.quantita;
-            }
-        });
+        const fleetState = computeSteelKegFleetState(breweryData, fleetDraft);
+        const {
+            fullInCellar,
+            outAtClients,
+            sporchiCount,
+            washedTotal,
+            fleetAdjTotal,
+            clientQueues,
+            displayClientByKey,
+        } = fleetState;
 
         // Aggregate per customer
         const todayMs = Date.now();
@@ -260,12 +152,6 @@ export const KegTrackingView: React.FC<KegTrackingViewProps> = ({ selectedYear, 
             phoneByClient.set(c.nome.trim().toUpperCase(), c.numeroTelefono);
         });
 
-        const outAtClients: Record<KegFleetFormat, number> = {
-            'FUSTO ACCIAIO 20L': 0,
-            'FUSTO ACCIAIO 24L': 0,
-            'FUSTO ACCIAIO 30L': 0,
-        };
-
         clientQueues.forEach((queue, key) => {
             const openQty = queue.reduce((s, item) => s + item.qty, 0);
             if (openQty <= 0) return;
@@ -273,7 +159,6 @@ export const KegTrackingView: React.FC<KegTrackingViewProps> = ({ selectedYear, 
             const normClient = key.slice(0, sepIdx);
             const fmt = key.slice(sepIdx + 1) as KegFleetFormat;
             const displayClient = displayClientByKey.get(key) || normClient;
-            outAtClients[fmt] += openQty;
 
             const unitDep = cfgByFormat.get(fmt)?.cauzioneUnitaria || 0;
             const existing = clientMap.get(normClient) || {
@@ -513,13 +398,23 @@ export const KegTrackingView: React.FC<KegTrackingViewProps> = ({ selectedYear, 
                     </p>
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2 sm:gap-3">
                     <div className="text-right hidden sm:block">
                         <div className="text-xs uppercase text-slate-400">Valore Cauzioni Fuori</div>
                         <div className="text-lg font-bold font-mono tabular-nums text-brew-accent">
                             € {totalDepositOut.toFixed(2)} ({totalOutAll} fusti)
                         </div>
                     </div>
+                    {hasPrevYearData && (
+                        <button
+                            type="button"
+                            onClick={handleRealignFromPrevYear}
+                            className="px-3 py-2 rounded-md border border-amber-500/70 bg-amber-950/40 hover:bg-amber-900/50 text-xs font-bold text-amber-300 transition-colors whitespace-nowrap"
+                            title={`Ricostruisce i saldi iniziali fusti al 01/01/${selectedYear} dallo stato netto al 31/12/${prevYear}`}
+                        >
+                            Riallinea da {prevYear}
+                        </button>
+                    )}
                     <button
                         type="button"
                         onClick={() => setShowWorkflowGuide(prev => !prev)}

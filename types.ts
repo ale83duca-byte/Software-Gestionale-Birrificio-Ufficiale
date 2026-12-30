@@ -87,6 +87,7 @@ export interface BrewHeader {
   carriedOverIngredients?: Movement[];
   litriFinaliOrigine?: string;
   litriGiaConfezionatiAnnoPrec?: number;
+  carriedOverPkgGasMc?: number;
   // Chiusura cantina (mantenendo lo storico del fermentatore) e supporto Doppia Cotta
   isCellarClosed?: boolean;
   isDoubleBatch?: boolean;

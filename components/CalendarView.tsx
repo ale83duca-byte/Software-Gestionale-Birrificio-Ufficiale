@@ -36,7 +36,7 @@ import {
     getMaintenanceLogs,
     analyzePlannedBrewStock
 } from '../services/calendarService';
-import { getBreweryData } from '../services/dataService';
+import { getBreweryData, importPendingCalendarFromPrevYear } from '../services/dataService';
 import { 
     PlusIcon, 
     TrashIcon, 
@@ -126,6 +126,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     const [cantinaConfig, setCantinaConfig] = useState<FermenterConfig[]>([]);
     const [activeCotte, setActiveCotte] = useState<BrewHeader[]>([]);
     const [loading, setLoading] = useState(true);
+    const [hasPrevYearCalendar, setHasPrevYearCalendar] = useState(false);
+    const prevYear = useMemo(() => String(parseInt(selectedYear, 10) - 1), [selectedYear]);
 
     // Filtri calendario
     const [filterCategory, setFilterCategory] = useState<string>('ALL');
@@ -197,15 +199,24 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 loadedPlannedBrews, 
                 loadedMaintenancePlans,
                 loadedMaintenanceLogs,
-                breweryData
+                breweryData,
+                prevData
             ] = await Promise.all([
                 getCalendarNotes(selectedYear),
                 getCellarPackagingEvents(selectedYear),
                 getPlannedBrews(selectedYear),
                 getMaintenancePlans(selectedYear),
                 getMaintenanceLogs(selectedYear),
-                getBreweryData(selectedYear)
+                getBreweryData(selectedYear),
+                getBreweryData(prevYear)
             ]);
+
+            setHasPrevYearCalendar(Boolean(prevData && (
+                (prevData.PLANNED_BREWS?.length || 0) > 0 ||
+                (prevData.CALENDAR_NOTES?.length || 0) > 0 ||
+                (prevData.MAINTENANCE_PLANS?.length || 0) > 0 ||
+                (prevData.MAINTENANCE_LOGS?.length || 0) > 0
+            )));
 
             setNotes(loadedNotes);
             setCellarEvents(loadedCellarEvents);
@@ -226,11 +237,29 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         } finally {
             setLoading(false);
         }
-    }, [selectedYear, showToast]);
+    }, [selectedYear, prevYear, showToast]);
 
     useEffect(() => {
         loadAllData();
     }, [loadAllData]);
+
+    const handleImportFromPrevYear = async () => {
+        const res = await importPendingCalendarFromPrevYear(selectedYear);
+        if (!res) {
+            showToast(`Dati anno ${prevYear} non trovati.`, 'error');
+            return;
+        }
+        const totalAdded = res.addedPlannedBrews + res.addedNotes + res.addedMaintenancePlans + res.addedMaintenanceLogs;
+        await loadAllData();
+        if (totalAdded === 0) {
+            showToast(`Calendario ${selectedYear} già allineato con ${res.prevYear}: nessun evento mancante da importare.`, 'info');
+        } else {
+            showToast(
+                `Importati da ${res.prevYear}: ${res.addedPlannedBrews} cotte pianificate, ${res.addedNotes} note, ${res.addedMaintenancePlans} piani e ${res.addedMaintenanceLogs} log manutenzione.`,
+                'success'
+            );
+        }
+    };
 
     // Birre disponibili per il cliente selezionato nel form di pianificazione
     const birreClienteForm = useMemo(() => {
@@ -774,6 +803,17 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                         <WrenchIcon className="w-4 h-4" />
                         <span>CIP & Manutenzioni ({maintenancePlans.length})</span>
                     </button>
+
+                    {hasPrevYearCalendar && (
+                        <button
+                            type="button"
+                            onClick={handleImportFromPrevYear}
+                            className="px-2.5 py-1.5 rounded-md text-xs font-bold border border-amber-500/70 bg-amber-950/40 hover:bg-amber-900/50 text-amber-300 transition-colors whitespace-nowrap"
+                            title={`Importa senza duplicati cotte pianificate aperte/future, note non completate/future e storico manutenzioni dal ${prevYear}`}
+                        >
+                            Importa da {prevYear}
+                        </button>
+                    )}
                 </div>
             </div>
 

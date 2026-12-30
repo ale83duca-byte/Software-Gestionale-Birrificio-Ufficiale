@@ -1,6 +1,41 @@
-import type { BreweryData, BrewerySheet, Movement, DatabaseItem, RawWarehouseItem, WarehouseStatus, PriceDBItem, InitialBeerStock, PackagingData, BrewHeader, FermentationDataPoint, BreweryProfile, Cliente, Birra, KegFleetConfigItem, KegFleetFormat, KegMovementLog, GasTankConfig, TechGasCylinderItem } from '../types';
+import type { BreweryData, BrewerySheet, Movement, DatabaseItem, RawWarehouseItem, WarehouseStatus, PriceDBItem, InitialBeerStock, PackagingData, BrewHeader, FermentationDataPoint, BreweryProfile, Cliente, Birra, KegFleetConfigItem, KegFleetFormat, GasTankConfig, TechGasCylinderItem } from '../types';
 import { getDb } from './db';
 import { computeDualLocationBeerStock } from '../utils/beerStockEngine';
+import { buildCarryoverKegLogsAndConfig } from '../utils/kegFleetEngine';
+
+const parseGasNumericSafe = (val: string | number | undefined): number => {
+    if (typeof val === 'number') return isFinite(val) ? val : 0;
+    if (!val) return 0;
+    const parsed = parseFloat(String(val).replace(',', '.'));
+    return isFinite(parsed) ? parsed : 0;
+};
+
+/**
+ * Calcola i m³ di gas da scalare dalla cisterna nell'anno corrente.
+ * Per le cotte riportate dall'anno precedente (`isCarriedOver`), il gas di cotta
+ * è già stato consumato e scalato nella giacenza di chiusura dell'anno precedente:
+ * si conta solo eventuale gas di confezionamento aggiunto nel nuovo anno.
+ */
+export const computeBrewGasMcForYearTank = (cotta: BrewHeader): number => {
+    const directPkg = parseGasNumericSafe(cotta.GAS_CONFEZIONAMENTO);
+    const counterPkg = Math.max(
+        0,
+        parseGasNumericSafe(cotta.gasPackagingCounterCurrent) - parseGasNumericSafe(cotta.gasPackagingCounterPrevious)
+    );
+    const pkgMc = directPkg > 0 ? directPkg : counterPkg;
+
+    if (cotta.isCarriedOver) {
+        return Math.max(0, pkgMc - (cotta.carriedOverPkgGasMc || 0));
+    }
+
+    const directBrew = parseGasNumericSafe(cotta.GAS_COTTA);
+    const counterBrew = Math.max(
+        0,
+        parseGasNumericSafe(cotta.gasBrewCounterCurrent) - parseGasNumericSafe(cotta.gasBrewCounterPrevious)
+    );
+    const brewMc = directBrew > 0 ? directBrew : counterBrew;
+    return Math.max(0, brewMc + pkgMc);
+};
 
 export const DEFAULT_GAS_TANK_CONFIG: GasTankConfig = {
     gasType: 'gpl',
@@ -525,41 +560,27 @@ export const createNewYear = async (newYear: string, importFromYear?: string, im
                 ),
             }));
             newData.MAINTENANCE_PLANS = (prevYearData.MAINTENANCE_PLANS || []).map(plan => ({ ...plan }));
+            newData.MAINTENANCE_LOGS = (prevYearData.MAINTENANCE_LOGS || []).map(log => ({ ...log }));
+            const newYearStartIso = `${newYear}-01-01`;
+            // Riporta le cotte pianificate non ancora completate/annullate o con data nel nuovo anno/futura
+            newData.PLANNED_BREWS = (prevYearData.PLANNED_BREWS || [])
+                .filter(pb => (pb.status !== 'PRODOTTA' && pb.status !== 'ANNULLATA') || (pb.date && pb.date >= newYearStartIso))
+                .map(pb => {
+                    const copy = { ...pb };
+                    delete copy.stockAnalysis;
+                    return copy;
+                });
+            // Riporta le note calendario non ancora completate o con data nel nuovo anno/futura
+            newData.CALENDAR_NOTES = (prevYearData.CALENDAR_NOTES || [])
+                .filter(n => !n.completed || (n.date && n.date >= newYearStartIso))
+                .map(n => ({ ...n }));
             newData.BREWERY_PROFILE = prevYearData.BREWERY_PROFILE
                 ? { ...prevYearData.BREWERY_PROFILE }
                 : { ...DEFAULT_BREWERY_PROFILE };
-            newData.KEG_FLEET_CONFIG = (prevYearData.KEG_FLEET_CONFIG && prevYearData.KEG_FLEET_CONFIG.length > 0)
-                ? prevYearData.KEG_FLEET_CONFIG.map(k => ({ ...k }))
-                : DEFAULT_KEG_FLEET_CONFIG.map(k => ({ ...k }));
 
-            // Riporta i saldi aperti di fusti acciaio presso ciascun cliente al 01/01 del nuovo anno
-            const clientKegBalance = new Map<string, number>();
-            (prevYearData.KEG_LOGS || []).forEach(log => {
-                if (!log.cliente) return;
-                const key = `${log.cliente}|${log.formato}`;
-                if (log.tipo === 'CONSEGNA_CLIENTE') {
-                    clientKegBalance.set(key, (clientKegBalance.get(key) || 0) + log.quantita);
-                } else if (log.tipo === 'RIENTRO_VUOTO') {
-                    clientKegBalance.set(key, (clientKegBalance.get(key) || 0) - log.quantita);
-                }
-            });
-            const carriedKegLogs: KegMovementLog[] = [];
-            clientKegBalance.forEach((qty, key) => {
-                if (qty > 0) {
-                    const [cliente, formato] = key.split('|');
-                    const cfg = newData.KEG_FLEET_CONFIG?.find(c => c.formato === formato);
-                    carriedKegLogs.push({
-                        id: `KEG_CARRY_${newYear}_${carriedKegLogs.length}`,
-                        data: `01/01/${newYear}`,
-                        tipo: 'CONSEGNA_CLIENTE',
-                        formato: formato as KegFleetFormat,
-                        quantita: qty,
-                        cliente,
-                        cauzioneTotale: qty * (cfg?.cauzioneUnitaria || 0),
-                        note: `Saldo fusti a rendere riportato da anno ${importFromYear}`,
-                    });
-                }
-            });
+            // Riporta parco fusti inox, saldi presso clienti e vuoti sporchi usando lo stesso motore FIFO della vista Parco Fusti
+            const { carriedFleetConfig, carriedKegLogs } = buildCarryoverKegLogsAndConfig(prevYearData, newYear, importFromYear);
+            newData.KEG_FLEET_CONFIG = carriedFleetConfig;
             newData.KEG_LOGS = carriedKegLogs;
             newData.SUMMARY_INVOICES = [];
             newData.QUOTES = []; // Quotes are not carried over
@@ -578,20 +599,11 @@ export const createNewYear = async (newYear: string, importFromYear?: string, im
                 return s + (r.litriScaricati || 0);
             }, 0);
             const totalUsedMc = (prevYearData.COTTE_HEAD || []).reduce((s, c) => {
-                if (calibrationMs > 0) {
+                if (calibrationMs > 0 && !c.isCarriedOver) {
                     const cMs = parseItalianDate(c.DATA_PROD)?.getTime() || 0;
                     if (cMs > 0 && cMs < calibrationMs) return s;
                 }
-                const parseVal = (v: string | number | undefined) => {
-                    if (typeof v === 'number') return v;
-                    if (!v) return 0;
-                    return parseFloat(String(v).replace(',', '.')) || 0;
-                };
-                const directB = parseVal(c.GAS_COTTA);
-                const cntB = Math.max(0, parseVal(c.gasBrewCounterCurrent) - parseVal(c.gasBrewCounterPrevious));
-                const directP = parseVal(c.GAS_CONFEZIONAMENTO);
-                const cntP = Math.max(0, parseVal(c.gasPackagingCounterCurrent) - parseVal(c.gasPackagingCounterPrevious));
-                return s + (directB > 0 ? directB : cntB) + (directP > 0 ? directP : cntP);
+                return s + computeBrewGasMcForYearTank(c);
             }, 0);
             const factor = prevGasCfg.fattoreConversioneLitriAMc > 0 ? prevGasCfg.fattoreConversioneLitriAMc : 0.26;
             const usedLitersEq = totalUsedMc / factor;
@@ -653,6 +665,13 @@ export const createNewYear = async (newYear: string, importFromYear?: string, im
                         // Calcola litri residui nel fermentatore
                         const remainingLiters = Math.max(0, litriFinali - prevPackaged);
 
+                        const directPkgPrev = parseGasNumericSafe(cotta.GAS_CONFEZIONAMENTO);
+                        const cntPkgPrev = Math.max(
+                            0,
+                            parseGasNumericSafe(cotta.gasPackagingCounterCurrent) - parseGasNumericSafe(cotta.gasPackagingCounterPrevious)
+                        );
+                        const carriedPkgGasMc = directPkgPrev > 0 ? directPkgPrev : cntPkgPrev;
+
                         activeCarriedOverCotte.push({
                             ...cotta,
                             isCarriedOver: true,
@@ -660,6 +679,7 @@ export const createNewYear = async (newYear: string, importFromYear?: string, im
                             carriedOverIngredients: lotIngredients,
                             litriFinaliOrigine: cotta.LITRI_FINALI,
                             litriGiaConfezionatiAnnoPrec: prevPackaged,
+                            carriedOverPkgGasMc: carriedPkgGasMc,
                             LITRI_FINALI: remainingLiters > 0 ? remainingLiters.toFixed(2).replace(/\.00$/, '') : cotta.LITRI_FINALI,
                             frozenPrices: cotta.frozenPrices || prevYearData.PRICE_DATABASE || [],
                             frozenCoeffs: cotta.frozenCoeffs || prevYearData.COST_COEFFICIENTS || {},
@@ -679,6 +699,96 @@ export const createNewYear = async (newYear: string, importFromYear?: string, im
     
     await saveBreweryData(newYear, newData);
     return true;
+};
+
+/**
+ * Riallinea in modo sicuro i soli saldi di apertura fusti (`KEG_CARRY_*`) e dotazione
+ * per un anno già creato partendo dallo stato netto effettivo al 31/12 dell'anno precedente,
+ * preservando tutti i movimenti nuovi registrati nell'anno corrente.
+ */
+export const realignKegCarryoverFromPrevYear = async (year: string): Promise<{
+    prevYear: string;
+    outCount: number;
+    dirtyCount: number;
+} | null> => {
+    const prevYear = String(parseInt(year, 10) - 1);
+    const [currentData, prevYearData] = await Promise.all([
+        getBreweryData(year),
+        getBreweryData(prevYear),
+    ]);
+    if (!currentData || !prevYearData) return null;
+
+    const { carriedFleetConfig, carriedKegLogs } = buildCarryoverKegLogsAndConfig(prevYearData, year, prevYear);
+    const nonCarryLogs = (currentData.KEG_LOGS || []).filter(l => !l.id.startsWith('KEG_CARRY_'));
+
+    currentData.KEG_FLEET_CONFIG = carriedFleetConfig;
+    currentData.KEG_LOGS = [...carriedKegLogs, ...nonCarryLogs];
+    await saveBreweryData(year, currentData);
+
+    const outCount = carriedKegLogs.filter(l => l.id.startsWith('KEG_CARRY_OUT_')).reduce((s, l) => s + l.quantita, 0);
+    const dirtyCount = carriedKegLogs.filter(l => l.id.startsWith('KEG_CARRY_DIRTY_')).reduce((s, l) => s + l.quantita, 0);
+    return { prevYear, outCount, dirtyCount };
+};
+
+/**
+ * Importa in modo sicuro (senza duplicati) eventuali cotte pianificate aperte/future,
+ * note calendario non completate/future, piani manutenzione mancanti e storico log manutenzione
+ * dall'anno precedente verso un anno già creato.
+ */
+export const importPendingCalendarFromPrevYear = async (year: string): Promise<{
+    prevYear: string;
+    addedPlannedBrews: number;
+    addedNotes: number;
+    addedMaintenancePlans: number;
+    addedMaintenanceLogs: number;
+} | null> => {
+    const prevYear = String(parseInt(year, 10) - 1);
+    const [currentData, prevYearData] = await Promise.all([
+        getBreweryData(year),
+        getBreweryData(prevYear),
+    ]);
+    if (!currentData || !prevYearData) return null;
+
+    const yearStartIso = `${year}-01-01`;
+
+    const existingBrewIds = new Set((currentData.PLANNED_BREWS || []).map(b => b.id));
+    const brewsToAdd = (prevYearData.PLANNED_BREWS || [])
+        .filter(pb => !existingBrewIds.has(pb.id) && ((pb.status !== 'PRODOTTA' && pb.status !== 'ANNULLATA') || (pb.date && pb.date >= yearStartIso)))
+        .map(pb => {
+            const copy = { ...pb };
+            delete copy.stockAnalysis;
+            return copy;
+        });
+
+    const existingNoteIds = new Set((currentData.CALENDAR_NOTES || []).map(n => n.id));
+    const notesToAdd = (prevYearData.CALENDAR_NOTES || [])
+        .filter(n => !existingNoteIds.has(n.id) && (!n.completed || (n.date && n.date >= yearStartIso)))
+        .map(n => ({ ...n }));
+
+    const existingPlanIds = new Set((currentData.MAINTENANCE_PLANS || []).map(p => p.id));
+    const plansToAdd = (prevYearData.MAINTENANCE_PLANS || [])
+        .filter(p => !existingPlanIds.has(p.id))
+        .map(p => ({ ...p }));
+
+    const existingLogIds = new Set((currentData.MAINTENANCE_LOGS || []).map(l => l.id));
+    const logsToAdd = (prevYearData.MAINTENANCE_LOGS || [])
+        .filter(l => !existingLogIds.has(l.id))
+        .map(l => ({ ...l }));
+
+    currentData.PLANNED_BREWS = [...(currentData.PLANNED_BREWS || []), ...brewsToAdd];
+    currentData.CALENDAR_NOTES = [...(currentData.CALENDAR_NOTES || []), ...notesToAdd];
+    currentData.MAINTENANCE_PLANS = [...(currentData.MAINTENANCE_PLANS || []), ...plansToAdd];
+    currentData.MAINTENANCE_LOGS = [...(currentData.MAINTENANCE_LOGS || []), ...logsToAdd];
+
+    await saveBreweryData(year, currentData);
+
+    return {
+        prevYear,
+        addedPlannedBrews: brewsToAdd.length,
+        addedNotes: notesToAdd.length,
+        addedMaintenancePlans: plansToAdd.length,
+        addedMaintenanceLogs: logsToAdd.length,
+    };
 };
 
 export const getActiveCellarLotsPreview = async (year: string): Promise<Array<{ lotto: string; birra: string; fermentatore: string; litri: number }>> => {

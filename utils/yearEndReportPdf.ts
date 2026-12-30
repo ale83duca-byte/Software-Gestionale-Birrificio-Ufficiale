@@ -213,7 +213,7 @@ const buildProductionSnapshot = (yData: BreweryData | null | undefined): Product
         }
     });
 
-    const cotte = yData.COTTE_HEAD || [];
+    const cotte = (yData.COTTE_HEAD || []).filter(c => !c.isCarriedOver);
     const pkgs = yData.CONFEZIONAMENTO || [];
 
     cotte.forEach(c => {
