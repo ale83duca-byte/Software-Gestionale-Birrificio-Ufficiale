@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { getBreweryData, getEffectiveBreweryProfile, updatePriceInDb } from '../services/dataService';
 import type { BreweryData, PriceDBItem, RawWarehouseItem, WarehouseStatus } from '../types';
-import { TIPOLOGIE_PRODOTTI } from '../constants';
+import { TIPOLOGIE_PRODOTTI, formatUnitPrice } from '../constants';
 import { useToast } from '../hooks/useToast';
 import { parseItalianDate } from '../utils/dateUtils';
 import {
@@ -92,7 +92,7 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({ selectedYear, ware
     const handlePriceUpdate = async () => {
         if (!editingItemKey) return;
 
-        const [, nome, marca, fornitore] = editingItemKey.split('|');
+        const [tipologia, nome, marca, fornitore] = editingItemKey.split('|');
         const newPrice = parseFloat(editingPrice.replace(',', '.'));
 
         if (isNaN(newPrice) || newPrice < 0) {
@@ -101,8 +101,8 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({ selectedYear, ware
         }
 
         try {
-            await updatePriceInDb(selectedYear, { NOME: nome, MARCA: marca, FORNITORE: fornitore }, newPrice);
-            showToast(`Prezzo per ${nome} aggiornato a €${newPrice.toFixed(2)}`, 'success');
+            await updatePriceInDb(selectedYear, { TIPOLOGIA: tipologia, NOME: nome, MARCA: marca, FORNITORE: fornitore }, newPrice);
+            showToast(`Prezzo per ${nome} aggiornato a €${formatUnitPrice(newPrice, tipologia === 'ETICHETTE')}`, 'success');
             setEditingItemKey(null);
             setRefreshKey(prev => prev + 1);
         } catch {
@@ -367,7 +367,7 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({ selectedYear, ware
                                 <tr>
                                     <th scope="col" className="px-6 py-3">TIPOLOGIA</th>
                                     <th scope="col" className="px-6 py-3">NOME PRODOTTO</th>
-                                    <th scope="col" className="px-6 py-3">MARCA</th>
+                                    <th scope="col" className="px-6 py-3">MARCA / FORMATO</th>
                                     <th scope="col" className="px-6 py-3">FORNITORE</th>
                                     <th scope="col" className="px-6 py-3 text-right">GIACENZA</th>
                                     <th scope="col" className="px-6 py-3 text-right">PREZZO</th>
@@ -376,7 +376,13 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({ selectedYear, ware
                             <tbody>
                                 {detailedWarehouse.map((item, index) => {
                                     const key = `${item.TIPOLOGIA}|${item.NOME}|${item.MARCA}|${item.FORNITORE}`;
-                                    const priceItem = priceDb.find(p => p.NOME === item.NOME && p.MARCA === item.MARCA && p.FORNITORE === item.FORNITORE);
+                                    const priceItem = priceDb.find(p => {
+                                        const sameId = p.NOME === item.NOME && p.MARCA === item.MARCA && p.FORNITORE === item.FORNITORE;
+                                        if (!sameId) return false;
+                                        const pTip = (p.TIPOLOGIA || '').toUpperCase().trim();
+                                        if (item.TIPOLOGIA === 'ETICHETTE') return pTip === 'ETICHETTE';
+                                        return pTip !== 'ETICHETTE';
+                                    });
                                     const isEditing = editingItemKey === key;
 
                                     const hasExpiredLots = warehouseStatus?.expiringSoonItems.some(
@@ -384,13 +390,15 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({ selectedYear, ware
                                             (parseItalianDate(expItem.scadenza)?.getTime() || 0) < new Date().setHours(0, 0, 0, 0)
                                     );
 
+                                    const isLabel = item.TIPOLOGIA === 'ETICHETTE';
+
                                     return (
                                         <tr key={index} className={`border-b border-slate-700 hover:bg-slate-600 ${hasExpiredLots ? 'bg-red-900/30 text-red-200' : ''}`}>
                                             <td className="px-6 py-4">{item.TIPOLOGIA}</td>
                                             <td className="px-6 py-4 font-medium">{item.NOME} {hasExpiredLots && <span className="text-red-400 text-xs ml-2">(Scaduto)</span>}</td>
                                             <td className="px-6 py-4">{item.MARCA || '-'}</td>
                                             <td className="px-6 py-4">{item.FORNITORE || '-'}</td>
-                                            <td className="px-6 py-4 font-bold text-right">{item.GIACENZA.toFixed(2)}</td>
+                                            <td className="px-6 py-4 font-bold text-right">{isLabel ? `${Math.round(item.GIACENZA)} pz` : item.GIACENZA.toFixed(2)}</td>
                                             <td className="px-6 py-4 font-bold text-right cursor-pointer" onClick={() => !isEditing && handlePriceClick(key, priceItem?.PREZZO)}>
                                                 {isEditing ? (
                                                     <input
@@ -404,7 +412,7 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({ selectedYear, ware
                                                     />
                                                 ) : (
                                                     <span className={priceItem ? 'text-brew-accent' : 'text-gray-400'}>
-                                                        {priceItem ? `€${priceItem.PREZZO.toFixed(2)}` : 'N/D'}
+                                                        {priceItem ? `€${formatUnitPrice(priceItem.PREZZO, isLabel)}` : 'N/D'}
                                                     </span>
                                                 )}
                                             </td>

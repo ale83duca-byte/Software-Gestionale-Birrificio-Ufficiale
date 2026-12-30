@@ -1,8 +1,8 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Modal } from './Modal';
-import { updateMovementAndSync } from '../services/dataService';
+import { updateMovementAndSync, getBreweryData, isInternalOwner } from '../services/dataService';
 import type { Movement } from '../types';
-import { TIPOLOGIE_PRODOTTI, STD_NOMI_MAGAZZINO } from '../constants';
+import { TIPOLOGIE_PRODOTTI, STD_NOMI_MAGAZZINO, LABEL_FORMATS } from '../constants';
 import { useToast } from '../hooks/useToast';
 import type { MovementWithIndex } from './MovementsView';
 
@@ -13,15 +13,50 @@ interface EditMovementModalProps {
 }
 
 const expirationTypes = ["MALTI", "LUPPOLI", "LIEVITI", "ADDITIVI"];
+const CUSTOM_FORMAT_OPTION = '__ALTRO__';
 
 export const EditMovementModal: React.FC<EditMovementModalProps> = ({ selectedYear, movementToEdit, onClose }) => {
     const [formData, setFormData] = useState<Omit<Movement, 'DATA_SCADENZA'> & { DATA_SCADENZA?: string }>({
         ...movementToEdit,
         DATA_SCADENZA: movementToEdit.DATA_SCADENZA ? new Date(movementToEdit.DATA_SCADENZA.split('/').reverse().join('-')).toISOString().split('T')[0] : ''
     });
+    const [internalBeerNames, setInternalBeerNames] = useState<string[]>([]);
+    const initialMarcaUpper = (movementToEdit.MARCA || '').toUpperCase().trim();
+    const isInitialStdLabel = (LABEL_FORMATS as readonly string[]).includes(initialMarcaUpper);
+    const [labelFormatChoice, setLabelFormatChoice] = useState(
+        movementToEdit.TIPOLOGIA === 'ETICHETTE'
+            ? (isInitialStdLabel ? initialMarcaUpper : (initialMarcaUpper ? CUSTOM_FORMAT_OPTION : '33CL'))
+            : '33CL'
+    );
+    const [customLabelFormat, setCustomLabelFormat] = useState(
+        movementToEdit.TIPOLOGIA === 'ETICHETTE' && !isInitialStdLabel ? initialMarcaUpper : ''
+    );
 
     const { showToast } = useToast();
+
+    useEffect(() => {
+        const loadInternalBeers = async () => {
+            const data = await getBreweryData(selectedYear);
+            if (!data) return;
+            const internalClientIds = new Set(
+                (data.CLIENTI || [])
+                    .filter(c => isInternalOwner(data, c.nome))
+                    .map(c => c.id)
+            );
+            const names = Array.from(
+                new Set(
+                    (data.BIRRE || [])
+                        .filter(b => internalClientIds.has(b.clienteId))
+                        .map(b => b.nomeBirra.trim())
+                        .filter(Boolean)
+                )
+            ).sort((a, b) => a.localeCompare(b));
+            setInternalBeerNames(names);
+        };
+        loadInternalBeers();
+    }, [selectedYear]);
     
+    const isLabelType = formData.TIPOLOGIA === 'ETICHETTE';
     const standardNames = useMemo(() => STD_NOMI_MAGAZZINO[formData.TIPOLOGIA] || [], [formData.TIPOLOGIA]);
     const needsExpiration = useMemo(() => expirationTypes.includes(formData.TIPOLOGIA), [formData.TIPOLOGIA]);
 
@@ -51,6 +86,21 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({ selectedYe
             return;
         }
 
+        let finalMarca = formData.MARCA;
+        let finalFornitore = (formData.FORNITORE || '').trim();
+        if (isLabelType) {
+            const rawFmt = labelFormatChoice === CUSTOM_FORMAT_OPTION ? customLabelFormat : labelFormatChoice;
+            finalMarca = rawFmt.replace(/\|/g, ' ').trim().toUpperCase();
+            if (!finalMarca) {
+                showToast("Indica la tipologia/formato dell'etichetta.", 'error');
+                return;
+            }
+            if (!finalFornitore) {
+                showToast("Per le etichette è obbligatorio definire il fornitore.", 'error');
+                return;
+            }
+        }
+
         let formattedScadenza: string | undefined = undefined;
         if (needsExpiration && formData.DATA_SCADENZA) { // formData.DATA_SCADENZA is 'YYYY-MM-DD' from input[type=date]
             const [year, month, day] = formData.DATA_SCADENZA.split('-').map(Number);
@@ -61,8 +111,11 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({ selectedYe
 
         const updatedMovement: Movement = {
             ...formData,
-            KG_LITRI_PZ: parseFloat(quantity.toFixed(2)),
-            PREZZO: price,
+            NOME: formData.NOME.replace(/\|/g, ' ').trim(),
+            MARCA: finalMarca,
+            FORNITORE: finalFornitore,
+            KG_LITRI_PZ: isLabelType ? Math.round(quantity) : parseFloat(quantity.toFixed(2)),
+            PREZZO: parseFloat(price.toFixed(4)),
             DATA_SCADENZA: formattedScadenza,
         };
         
@@ -74,6 +127,12 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({ selectedYe
             showToast(`Errore: ${error.message}`, 'error');
         }
     };
+
+    const labelBeerOptions = useMemo(() => {
+        const set = new Set(internalBeerNames);
+        if (isLabelType && formData.NOME) set.add(formData.NOME);
+        return Array.from(set).sort((a, b) => a.localeCompare(b));
+    }, [internalBeerNames, isLabelType, formData.NOME]);
 
     return (
         <Modal title={`Modifica Carico Merce - ${selectedYear}`} isOpen={true} onClose={onClose}>
@@ -92,8 +151,18 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({ selectedYe
                         {TIPOLOGIE_PRODOTTI.map(t => <option key={t} value={t}>{t}</option>)}
                     </select>
                 </Field>
-                 <Field label="Nome Prodotto">
-                    {standardNames.length > 0 ? (
+                 <Field label={isLabelType ? "Nome Birra (Birrificio Centrale)" : "Nome Prodotto"}>
+                    {isLabelType ? (
+                        <select
+                            value={formData.NOME}
+                            onChange={(e) => handleInputChange('NOME', e.target.value)}
+                            className="w-full bg-brew-dark p-2 rounded-md border border-slate-600"
+                            required
+                        >
+                            <option value="">Seleziona...</option>
+                            {labelBeerOptions.map(name => <option key={name} value={name}>{name}</option>)}
+                        </select>
+                    ) : standardNames.length > 0 ? (
                          <select
                             value={formData.NOME}
                             onChange={(e) => handleInputChange('NOME', e.target.value)}
@@ -106,15 +175,34 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({ selectedYe
                          <Input value={formData.NOME} onChange={v => handleInputChange('NOME', v)} required />
                     )}
                  </Field>
-                 <Field label="Marca"><Input value={formData.MARCA} onChange={v => handleInputChange('MARCA', v)} /></Field>
-                 <Field label="Fornitore"><Input value={formData.FORNITORE} onChange={v => handleInputChange('FORNITORE', v)} /></Field>
-                 <Field label="Kg/Litri/Pz"><Input value={String(formData.KG_LITRI_PZ)} onChange={v => handleInputChange('KG_LITRI_PZ', v)} required type="text" pattern="[0-9.,]*" /></Field>
+                 {isLabelType ? (
+                    <Field label="Tipologia / Formato Etichetta">
+                        <div className="space-y-2">
+                            <select
+                                value={labelFormatChoice}
+                                onChange={(e) => setLabelFormatChoice(e.target.value)}
+                                className="w-full bg-brew-dark p-2 rounded-md border border-slate-600"
+                                required
+                            >
+                                {LABEL_FORMATS.map(fmt => <option key={fmt} value={fmt}>{fmt}</option>)}
+                                <option value={CUSTOM_FORMAT_OPTION}>Altro formato...</option>
+                            </select>
+                            {labelFormatChoice === CUSTOM_FORMAT_OPTION && (
+                                <Input value={customLabelFormat} onChange={setCustomLabelFormat} placeholder="Es. LATTINA 33CL..." required />
+                            )}
+                        </div>
+                    </Field>
+                 ) : (
+                    <Field label="Marca"><Input value={formData.MARCA} onChange={v => handleInputChange('MARCA', v)} /></Field>
+                 )}
+                 <Field label={isLabelType ? "Fornitore *" : "Fornitore"}><Input value={formData.FORNITORE} onChange={v => handleInputChange('FORNITORE', v)} required={isLabelType} /></Field>
+                 <Field label={isLabelType ? "Quantità (Pezzi / Etichette)" : "Kg/Litri/Pz"}><Input value={String(formData.KG_LITRI_PZ)} onChange={v => handleInputChange('KG_LITRI_PZ', v)} required type="text" pattern="[0-9.,]*" /></Field>
                  {needsExpiration && (
                      <Field label="Data di Scadenza"><Input value={formData.DATA_SCADENZA || ''} onChange={v => handleInputChange('DATA_SCADENZA', v)} type="date" required/></Field>
                  )}
                  <Field label="N. Fattura"><Input value={formData.N_FATTURA} onChange={v => handleInputChange('N_FATTURA', v)} /></Field>
-                 <Field label="Lotto Fornitore"><Input value={formData.LOTTO_FORNITORE} onChange={v => handleInputChange('LOTTO_FORNITORE', v)} /></Field>
-                 <Field label="Prezzo">
+                 <Field label={isLabelType ? "Lotto Fornitore (facoltativo per bobine)" : "Lotto Fornitore"}><Input value={formData.LOTTO_FORNITORE} onChange={v => handleInputChange('LOTTO_FORNITORE', v)} /></Field>
+                 <Field label={isLabelType ? "Prezzo a singola etichetta (€)" : "Prezzo"}>
                     <Input 
                         value={String(formData.PREZZO)} 
                         onChange={v => handleInputChange('PREZZO', v)} 

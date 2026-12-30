@@ -830,7 +830,7 @@ const syncWithMovements = (movements: Movement[]) => {
     const dbItems = new Map<string, DatabaseItem>();
     safeMovements.forEach(m => {
         if (m.KG_LITRI_PZ > 0 && m.NOME) {
-            const key = `${m.NOME}|${m.MARCA}`;
+            const key = `${m.TIPOLOGIA}|${m.NOME}|${m.MARCA}`;
             if (!dbItems.has(key)) {
                 dbItems.set(key, { TIPOLOGIA: m.TIPOLOGIA, NOME: m.NOME, MARCA: m.MARCA, FORNITORE: m.FORNITORE });
             }
@@ -855,19 +855,26 @@ export const addMovementsAndSync = async (year: string, newMovements: Movement[]
     const data = await getBreweryData(year) || getDefaultData();
     data.MOVIMENTAZIONE.push(...newMovements);
 
-    // Update Price Database
+    // Update Price Database (scoped by TIPOLOGIA when available to avoid collisions between beer labels and raw ingredients)
     newMovements.forEach(movement => {
         if (movement.KG_LITRI_PZ > 0 && movement.PREZZO && movement.PREZZO > 0) {
+            const normTip = (movement.TIPOLOGIA || '').toUpperCase().trim();
             const newItem: PriceDBItem = {
+                TIPOLOGIA: normTip || undefined,
                 NOME: movement.NOME.toUpperCase().trim(),
                 MARCA: (movement.MARCA || '').toUpperCase().trim(),
                 FORNITORE: (movement.FORNITORE || '').toUpperCase().trim(),
                 PREZZO: movement.PREZZO,
                 DATA_ULTIMO_CARICO: movement.DATA,
             };
-            const index = data.PRICE_DATABASE.findIndex(
-                item => item.NOME === newItem.NOME && item.MARCA === newItem.MARCA && item.FORNITORE === newItem.FORNITORE
-            );
+            const index = data.PRICE_DATABASE.findIndex(item => {
+                const itemTip = (item.TIPOLOGIA || '').toUpperCase().trim();
+                const sameIdentity = item.NOME === newItem.NOME && item.MARCA === newItem.MARCA && item.FORNITORE === newItem.FORNITORE;
+                if (!sameIdentity) return false;
+                if (itemTip && normTip) return itemTip === normTip;
+                if (normTip === 'ETICHETTE') return itemTip === 'ETICHETTE';
+                return itemTip !== 'ETICHETTE';
+            });
             if (index > -1) {
                 data.PRICE_DATABASE[index] = newItem;
             } else {
@@ -891,16 +898,23 @@ export const updateMovementAndSync = async (year: string, originalIndex: number,
     data.MOVIMENTAZIONE[originalIndex] = updatedMovement;
     
     if (updatedMovement.KG_LITRI_PZ > 0 && updatedMovement.PREZZO && updatedMovement.PREZZO > 0) {
+        const normTip = (updatedMovement.TIPOLOGIA || '').toUpperCase().trim();
         const newItem: PriceDBItem = {
+            TIPOLOGIA: normTip || undefined,
             NOME: updatedMovement.NOME.toUpperCase().trim(),
             MARCA: (updatedMovement.MARCA || '').toUpperCase().trim(),
             FORNITORE: (updatedMovement.FORNITORE || '').toUpperCase().trim(),
             PREZZO: updatedMovement.PREZZO,
             DATA_ULTIMO_CARICO: updatedMovement.DATA,
         };
-        const index = data.PRICE_DATABASE.findIndex(
-            item => item.NOME === newItem.NOME && item.MARCA === newItem.MARCA && item.FORNITORE === newItem.FORNITORE
-        );
+        const index = data.PRICE_DATABASE.findIndex(item => {
+            const itemTip = (item.TIPOLOGIA || '').toUpperCase().trim();
+            const sameIdentity = item.NOME === newItem.NOME && item.MARCA === newItem.MARCA && item.FORNITORE === newItem.FORNITORE;
+            if (!sameIdentity) return false;
+            if (itemTip && normTip) return itemTip === normTip;
+            if (normTip === 'ETICHETTE') return itemTip === 'ETICHETTE';
+            return itemTip !== 'ETICHETTE';
+        });
         if (index > -1) {
             data.PRICE_DATABASE[index] = newItem;
         } else {
@@ -1134,6 +1148,31 @@ export const upsertBeerWithCascade = async (year: string, birraToSave: Birra) =>
             }
             return ov;
         });
+
+        // Propaga il cambio nome birra interna anche alle etichette in magazzino e nel listino prezzi
+        if (isInternalOwner(data, ownerName)) {
+            const oldUpper = oldName.toUpperCase().trim();
+            const newUpper = newName.toUpperCase().trim();
+            let labelsUpdated = false;
+            data.MOVIMENTAZIONE = (data.MOVIMENTAZIONE || []).map(m => {
+                if ((m.TIPOLOGIA || '').toUpperCase().trim() === 'ETICHETTE' && (m.NOME || '').toUpperCase().trim() === oldUpper) {
+                    labelsUpdated = true;
+                    return { ...m, NOME: newUpper };
+                }
+                return m;
+            });
+            data.PRICE_DATABASE = (data.PRICE_DATABASE || []).map(p => {
+                if ((p.TIPOLOGIA || '').toUpperCase().trim() === 'ETICHETTE' && (p.NOME || '').toUpperCase().trim() === oldUpper) {
+                    return { ...p, NOME: newUpper };
+                }
+                return p;
+            });
+            if (labelsUpdated) {
+                const { magazzino, database } = syncWithMovements(data.MOVIMENTAZIONE);
+                data.MAGAZZINO = magazzino;
+                data.DATABASE = database;
+            }
+        }
     }
 
     await saveBreweryData(year, data);
@@ -1413,25 +1452,46 @@ export const checkLottoExists = async (year: string, lottoId: string): Promise<b
     return data.COTTE_HEAD.some(cotta => cotta.LOTTO.toUpperCase() === lottoId.toUpperCase());
 };
 
-export const updatePriceInDb = async (year: string, itemIdentifier: { NOME: string, MARCA: string, FORNITORE: string }, newPrice: number) => {
+export const updatePriceInDb = async (
+    year: string,
+    itemIdentifier: { TIPOLOGIA?: string; NOME: string; MARCA: string; FORNITORE: string },
+    newPrice: number
+) => {
     const data = await getBreweryData(year);
     if (!data) return;
 
+    const normTip = (itemIdentifier.TIPOLOGIA || '').toUpperCase().trim();
+    const normNome = itemIdentifier.NOME.toUpperCase().trim();
+    const normMarca = (itemIdentifier.MARCA || '').toUpperCase().trim();
+    const normForn = (itemIdentifier.FORNITORE || '').toUpperCase().trim();
+
     const priceDb = data.PRICE_DATABASE || [];
-    const index = priceDb.findIndex(p => 
-        p.NOME === itemIdentifier.NOME &&
-        p.MARCA === itemIdentifier.MARCA &&
-        p.FORNITORE === itemIdentifier.FORNITORE
-    );
+    const index = priceDb.findIndex(p => {
+        const pTip = (p.TIPOLOGIA || '').toUpperCase().trim();
+        const sameId =
+            p.NOME.toUpperCase().trim() === normNome &&
+            (p.MARCA || '').toUpperCase().trim() === normMarca &&
+            (p.FORNITORE || '').toUpperCase().trim() === normForn;
+        if (!sameId) return false;
+        if (normTip && pTip) return pTip === normTip;
+        if (normTip === 'ETICHETTE') return pTip === 'ETICHETTE';
+        return pTip !== 'ETICHETTE';
+    });
 
     const today = new Date().toLocaleDateString('it-IT');
 
     if (index > -1) {
         priceDb[index].PREZZO = newPrice;
         priceDb[index].DATA_ULTIMO_CARICO = today;
+        if (normTip && !priceDb[index].TIPOLOGIA) {
+            priceDb[index].TIPOLOGIA = normTip;
+        }
     } else {
         priceDb.push({
-            ...itemIdentifier,
+            TIPOLOGIA: normTip || undefined,
+            NOME: normNome,
+            MARCA: normMarca,
+            FORNITORE: normForn,
             PREZZO: newPrice,
             DATA_ULTIMO_CARICO: today,
         });
@@ -1628,6 +1688,91 @@ export const updatePackagingTmcWithCascade = async (
                     : it
             ),
         }));
+    }
+
+    await saveBreweryData(year, data);
+};
+
+export const completeUnlabeledPackaging = async (
+    year: string,
+    params: {
+        lotto: string;
+        formato: string;
+        idOperazione?: string;
+        dischargeLabel?: {
+            nome: string;
+            formatoEtichetta: string;
+            fornitore: string;
+            lottoFornitore: string;
+            qty: number;
+        };
+    }
+) => {
+    const data = await getBreweryData(year);
+    if (!data) throw new Error('Archivio anno non trovato.');
+
+    const targetLotto = (params.lotto || '').trim().toUpperCase();
+    const targetFormato = (params.formato || '').trim().toUpperCase();
+    const today = new Date().toLocaleDateString('it-IT');
+
+    let matchedRows = 0;
+    const matchedIds: string[] = [];
+
+    data.CONFEZIONAMENTO = (data.CONFEZIONAMENTO || []).map(pkg => {
+        const matchById = Boolean(params.idOperazione && pkg.ID_OPERAZIONE === params.idOperazione);
+        const matchByLotFmt =
+            !params.idOperazione &&
+            (pkg.LOTTO_PROD || '').trim().toUpperCase() === targetLotto &&
+            (pkg.FORMATO || '').trim().toUpperCase() === targetFormato &&
+            (pkg.unlabeledQty || 0) > 0 &&
+            !pkg.labelingCompleted;
+
+        if (matchById || matchByLotFmt) {
+            matchedRows++;
+            matchedIds.push(pkg.ID_OPERAZIONE);
+            const addedLabels = matchById && params.dischargeLabel ? params.dischargeLabel.qty : 0;
+            return {
+                ...pkg,
+                labelsQtyUsed: (pkg.labelsQtyUsed || 0) + (addedLabels > 0 ? addedLabels : (pkg.unlabeledQty || 0)),
+                labelFormatUsed: pkg.labelFormatUsed || params.dischargeLabel?.formatoEtichetta,
+                unlabeledQty: 0,
+                labelingCompleted: true,
+                labelingCompletedDate: today,
+            };
+        }
+        return pkg;
+    });
+
+    if (matchedRows === 0) {
+        throw new Error('Nessuna riga di confezionamento senza etichetta trovata.');
+    }
+
+    if (params.dischargeLabel && params.dischargeLabel.qty > 0) {
+        const dl = params.dischargeLabel;
+        const normNome = dl.nome.toUpperCase().trim();
+        const normMarca = dl.formatoEtichetta.toUpperCase().trim();
+        const normForn = (dl.fornitore || '').toUpperCase().trim();
+        const normLotto = (dl.lottoFornitore || '').toUpperCase().trim();
+        const targetRef = params.idOperazione || matchedIds[0] || `ETICHETTATURA_${Date.now()}`;
+
+        data.MOVIMENTAZIONE = [
+            ...(data.MOVIMENTAZIONE || []),
+            {
+                DATA: today,
+                TIPOLOGIA: 'ETICHETTE',
+                NOME: normNome,
+                MARCA: normMarca,
+                FORNITORE: normForn,
+                KG_LITRI_PZ: -Math.abs(dl.qty),
+                N_FATTURA: targetRef,
+                LOTTO_FORNITORE: normLotto === 'NESSUN_LOTTO' ? '' : normLotto,
+                LOTTO_PRODUZIONE: targetLotto,
+            },
+        ];
+
+        const { magazzino, database } = syncWithMovements(data.MOVIMENTAZIONE);
+        data.MAGAZZINO = magazzino;
+        data.DATABASE = database;
     }
 
     await saveBreweryData(year, data);

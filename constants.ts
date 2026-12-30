@@ -17,8 +17,30 @@ export const STD_NOMI_MAGAZZINO: Record<string, string[]> = {
 };
 
 export const TIPOLOGIE_PRODOTTI = [
-    "MALTI", "LUPPOLI", "LIEVITI", "ADDITIVI", "SANIFICANTI", "TAPPI", "FUSTI", "CARTONI", "BOTTIGLIE"
+    "MALTI", "LUPPOLI", "LIEVITI", "ADDITIVI", "SANIFICANTI", "TAPPI", "FUSTI", "CARTONI", "BOTTIGLIE", "ETICHETTE"
 ];
+
+export const LABEL_FORMATS = ["33CL", "50CL", "75CL"] as const;
+
+export const getLabelFormatFromPackagingFormat = (packagingFormat: string): string => {
+    const upper = (packagingFormat || '').toUpperCase();
+    if (upper.includes('33')) return '33CL';
+    if (upper.includes('50')) return '50CL';
+    if (upper.includes('75')) return '75CL';
+    return '';
+};
+
+export const formatUnitPrice = (price: number, forceFourDecimals = false): string => {
+    if (!Number.isFinite(price)) return '0.00';
+    if (forceFourDecimals) {
+        return price.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.00').replace(/(\.\d)$/, '$10');
+    }
+    const fixed4 = price.toFixed(4);
+    if (!fixed4.endsWith('00')) {
+        return fixed4.replace(/0+$/, '');
+    }
+    return price.toFixed(2);
+};
 
 export const CONFIG_PACKAGING: Record<string, { pezziPerCartone: number; litriUnit: number; nomeInvCont: string; nomeInvScatola: string | null }> = {
     "BOTT. 33CL": { pezziPerCartone: 24, litriUnit: 0.33, nomeInvCont: "BOTTIGLIA 33CL", nomeInvScatola: "CARTONE X 33CL" },

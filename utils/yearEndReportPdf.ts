@@ -5,9 +5,16 @@ import type {
     BrewHeader,
     Movement,
     PackagingData,
+    TechGasCode,
 } from '../types';
 import { TIPOLOGIE_PRODOTTI } from '../constants';
-import { getEffectiveBreweryProfile, isInternalOwner } from '../services/dataService';
+import {
+    computeBrewGasMcForYearTank,
+    getEffectiveBreweryProfile,
+    getEffectiveGasTankConfig,
+    getEffectiveTechGasConfig,
+    isInternalOwner,
+} from '../services/dataService';
 import {
     computeCleanSalesAndWaste,
     computeDualLocationBeerStock,
@@ -98,7 +105,7 @@ const getCategoryUnit = (cat: string): { label: string; decimals: number } => {
     if (upper === 'LIEVITI') return { label: 'kg / pz', decimals: 2 };
     if (upper === 'ADDITIVI') return { label: 'kg / L', decimals: 2 };
     if (upper === 'SANIFICANTI') return { label: 'L / kg', decimals: 2 };
-    if (upper === 'BOTTIGLIE' || upper === 'TAPPI' || upper === 'CARTONI' || upper === 'FUSTI') {
+    if (upper === 'BOTTIGLIE' || upper === 'TAPPI' || upper === 'CARTONI' || upper === 'FUSTI' || upper === 'ETICHETTE') {
         return { label: 'pz', decimals: 0 };
     }
     return { label: 'unità', decimals: 2 };
@@ -519,9 +526,22 @@ const buildRawMaterialsSummary = (data: BreweryData): RawMaterialCategorySummary
         });
     });
 
-    const resolveBucket = (rawCat: string, rawName: string): { cat: string; displayName: string; memberName: string } => {
-        const cleanCat = (rawCat || 'ALTRO').toUpperCase().trim();
+    const resolveBucket = (
+        rawCat: string,
+        rawName: string,
+        rawMarca?: string
+    ): { cat: string; displayName: string; memberName: string } => {
+        let cleanCat = (rawCat || 'ALTRO').toUpperCase().trim();
         const cleanName = (rawName || 'NON SPECIFICATO').toUpperCase().trim();
+        const cleanMarca = (rawMarca || '').toUpperCase().trim();
+
+        // Normalizza eventuali varianti singolari/spazi per le etichette
+        if (cleanCat === 'ETICHETTA' || cleanCat === 'ETICHETTE') {
+            cleanCat = 'ETICHETTE';
+            const labelDisplay = cleanMarca ? `${cleanName} — ${cleanMarca}` : cleanName;
+            return { cat: cleanCat, displayName: labelDisplay, memberName: labelDisplay };
+        }
+
         const normIngCat = normalizeIngredientCategory(cleanCat);
         if (normIngCat) {
             const grp = groupLookup.get(`${normIngCat}|${cleanName}`);
@@ -571,7 +591,7 @@ const buildRawMaterialsSummary = (data: BreweryData): RawMaterialCategorySummary
     // 1. Giacenza a terra attuale da MAGAZZINO
     (data.MAGAZZINO || []).forEach(w => {
         if (w.GIACENZA < 0.01) return;
-        const { cat, displayName, memberName } = resolveBucket(w.TIPOLOGIA, w.NOME);
+        const { cat, displayName, memberName } = resolveBucket(w.TIPOLOGIA, w.NOME, w.MARCA);
         const item = ensureItem(cat, displayName, memberName);
         item.stockOnHand += w.GIACENZA;
     });
@@ -580,7 +600,7 @@ const buildRawMaterialsSummary = (data: BreweryData): RawMaterialCategorySummary
     (data.MOVIMENTAZIONE || []).forEach(m => {
         const qty = m.KG_LITRI_PZ || 0;
         if (qty === 0) return;
-        const { cat, displayName, memberName } = resolveBucket(m.TIPOLOGIA, m.NOME);
+        const { cat, displayName, memberName } = resolveBucket(m.TIPOLOGIA, m.NOME, m.MARCA);
         const cBucket = ensureCat(cat);
         const item = ensureItem(cat, displayName, memberName);
 
@@ -644,6 +664,401 @@ const buildRawMaterialsSummary = (data: BreweryData): RawMaterialCategorySummary
     });
 
     return result;
+};
+
+// -----------------------------------------------------------------------------
+// SNAPSHOT: BIRRE SEMI-LAVORATE IN CANTINA (FERMENTATORI OCCUPATI)
+// -----------------------------------------------------------------------------
+interface SemiFinishedLotRow {
+    fermentatore: string;
+    fermenterCapacity: number | null;
+    lotto: string;
+    cliente: string;
+    isInternal: boolean;
+    nomeBirra: string;
+    style: string;
+    dataProd: string;
+    litriTotaliLotto: number;
+    litriGiaConfezionati: number;
+    litriResidui: number;
+    isCarriedOver: boolean;
+    carriedOverFromYear?: string;
+}
+
+interface SemiFinishedSnapshot {
+    rows: SemiFinishedLotRow[];
+    totalRemainingLiters: number;
+    internalRemainingLiters: number;
+    beerfirmRemainingLiters: number;
+    totalLotsCount: number;
+    occupiedFermentersCount: number;
+}
+
+const buildSemiFinishedSnapshot = (data: BreweryData): SemiFinishedSnapshot => {
+    const packagedByLot = new Map<string, number>();
+    (data.CONFEZIONAMENTO || []).forEach(p => {
+        if (!p.LOTTO_PROD) return;
+        packagedByLot.set(p.LOTTO_PROD, (packagedByLot.get(p.LOTTO_PROD) || 0) + (p.LITRI_TOT || 0));
+    });
+
+    const capacityByFerm = new Map<string, number>();
+    (data.CANTINA_CONFIG || []).forEach(f => {
+        if (f.nome) capacityByFerm.set(f.nome.trim().toUpperCase(), f.capacita || 0);
+    });
+
+    const beerStyleLookup = new Map<string, string>();
+    (data.BIRRE || []).forEach(b => {
+        if (b.nomeBirra && b.tipologia) {
+            beerStyleLookup.set(b.nomeBirra.trim().toUpperCase(), b.tipologia.trim());
+        }
+    });
+
+    const rows: SemiFinishedLotRow[] = [];
+    const occupiedSet = new Set<string>();
+    let totalRemainingLiters = 0;
+    let internalRemainingLiters = 0;
+    let beerfirmRemainingLiters = 0;
+
+    (data.COTTE_HEAD || []).forEach(cotta => {
+        const fermName = (cotta.FERMENTATORE || '').trim();
+        const litriFinali = parseNum(cotta.LITRI_FINALI);
+        const packaged = round1(packagedByLot.get(cotta.LOTTO) || 0);
+
+        // Stessa logica di chiusura cantina usata in services/dataService.ts (tolleranza 0.5 L)
+        const isStillInCellar =
+            !cotta.isCellarClosed &&
+            fermName !== '' &&
+            litriFinali > 0 &&
+            packaged < litriFinali - 0.5;
+
+        if (!isStillInCellar) return;
+
+        const remaining = round1(Math.max(0, litriFinali - packaged));
+        if (remaining <= 0.05) return;
+
+        const isInt = isInternalOwner(data, cotta.CLIENTE);
+        const beerName = (cotta.NOME_BIRRA || 'Sconosciuta').trim();
+        const style =
+            (cotta.TIPO_BIRRA && cotta.TIPO_BIRRA.trim()) ||
+            beerStyleLookup.get(beerName.toUpperCase()) ||
+            '';
+        const cap = capacityByFerm.get(fermName.toUpperCase());
+
+        rows.push({
+            fermentatore: fermName,
+            fermenterCapacity: cap && cap > 0 ? cap : null,
+            lotto: cotta.LOTTO || '—',
+            cliente: (cotta.CLIENTE || 'Non Specificato').trim(),
+            isInternal: isInt,
+            nomeBirra: beerName,
+            style,
+            dataProd: cotta.DATA_PROD || '—',
+            litriTotaliLotto: round1(litriFinali),
+            litriGiaConfezionati: packaged,
+            litriResidui: remaining,
+            isCarriedOver: Boolean(cotta.isCarriedOver),
+            carriedOverFromYear: cotta.carriedOverFromYear,
+        });
+
+        occupiedSet.add(fermName.toUpperCase());
+        totalRemainingLiters += remaining;
+        if (isInt) internalRemainingLiters += remaining;
+        else beerfirmRemainingLiters += remaining;
+    });
+
+    rows.sort(
+        (a, b) =>
+            a.fermentatore.localeCompare(b.fermentatore) ||
+            parseItDate(a.dataProd).getTime() - parseItDate(b.dataProd).getTime() ||
+            a.lotto.localeCompare(b.lotto)
+    );
+
+    return {
+        rows,
+        totalRemainingLiters: round1(totalRemainingLiters),
+        internalRemainingLiters: round1(internalRemainingLiters),
+        beerfirmRemainingLiters: round1(beerfirmRemainingLiters),
+        totalLotsCount: rows.length,
+        occupiedFermentersCount: occupiedSet.size,
+    };
+};
+
+// -----------------------------------------------------------------------------
+// SNAPSHOT: CONSUMO GAS (GPL / METANO) ANNUO & MEDIA A COTTA
+// -----------------------------------------------------------------------------
+interface GasSnapshot {
+    gasType: 'gpl' | 'metano';
+    gasLabel: string;
+    factorLitersToMc: number;
+    hasTankData: boolean;
+    dataTaratura?: string;
+    initialTankLiters: number;
+    refillsCount: number;
+    totalRefilledLiters: number;
+    totalRefilledMc: number;
+    estimatedRemainingLiters: number;
+    estimatedRemainingMc: number;
+    usableMaxLiters: number;
+    fillPercentOfUsable: number;
+    totalBrewMc: number;
+    totalPkgMc: number;
+    carriedOverPkgMc: number;
+    totalConsumedMc: number;
+    totalConsumedLitersEq: number;
+    brewsTotalCount: number;
+    brewsWithGasCount: number;
+    brewsWithoutGasCount: number;
+    avgMcPerBrew: number | null;
+    avgLitersPerBrewEq: number | null;
+    monthly: Array<{
+        month: string;
+        brewsWithGas: number;
+        brewMc: number;
+        pkgMc: number;
+        totalMc: number;
+        litersEq: number;
+    }>;
+}
+
+const buildGasSnapshot = (yData: BreweryData | null | undefined): GasSnapshot => {
+    const cfg = getEffectiveGasTankConfig(yData);
+    const gasType = cfg.gasType === 'metano' ? 'metano' : 'gpl';
+    const gasLabel = gasType === 'metano' ? 'Metano' : 'GPL';
+    const factor = cfg.fattoreConversioneLitriAMc > 0 ? cfg.fattoreConversioneLitriAMc : 0.26;
+    const usableMaxLiters = Math.max(1, cfg.capacitaTotaleLitri * (cfg.percentualeRiempimentoMax / 100));
+
+    const empty: GasSnapshot = {
+        gasType,
+        gasLabel,
+        factorLitersToMc: factor,
+        hasTankData: false,
+        dataTaratura: cfg.dataTaratura,
+        initialTankLiters: cfg.litriInizialiAnno || 0,
+        refillsCount: 0,
+        totalRefilledLiters: 0,
+        totalRefilledMc: 0,
+        estimatedRemainingLiters: 0,
+        estimatedRemainingMc: 0,
+        usableMaxLiters,
+        fillPercentOfUsable: 0,
+        totalBrewMc: 0,
+        totalPkgMc: 0,
+        carriedOverPkgMc: 0,
+        totalConsumedMc: 0,
+        totalConsumedLitersEq: 0,
+        brewsTotalCount: 0,
+        brewsWithGasCount: 0,
+        brewsWithoutGasCount: 0,
+        avgMcPerBrew: null,
+        avgLitersPerBrewEq: null,
+        monthly: MONTH_SHORT.map(month => ({
+            month,
+            brewsWithGas: 0,
+            brewMc: 0,
+            pkgMc: 0,
+            totalMc: 0,
+            litersEq: 0,
+        })),
+    };
+    if (!yData) return empty;
+
+    const calibrationMs = cfg.dataTaratura ? parseItDate(cfg.dataTaratura).getTime() : 0;
+    const refills = yData.GAS_REFILLS || [];
+    let totalRefilledLitersAllYear = 0;
+    let refilledSinceCalibrationLiters = 0;
+
+    refills.forEach(r => {
+        const l = r.litriScaricati || 0;
+        totalRefilledLitersAllYear += l;
+        if (calibrationMs > 0) {
+            const rMs = parseItDate(r.data).getTime();
+            if (rMs > 0 && rMs < calibrationMs) return;
+        }
+        refilledSinceCalibrationLiters += l;
+    });
+
+    let totalBrewMc = 0;
+    let totalPkgMc = 0;
+    let carriedOverPkgMc = 0;
+    let consumedMcForCurrentBrews = 0;
+    let consumedMcSinceCalibration = 0;
+    let brewsTotalCount = 0;
+    let brewsWithGasCount = 0;
+
+    (yData.COTTE_HEAD || []).forEach(c => {
+        const directPkg = parseNum(c.GAS_CONFEZIONAMENTO);
+        const cntPkg = Math.max(0, parseNum(c.gasPackagingCounterCurrent) - parseNum(c.gasPackagingCounterPrevious));
+        const rawPkgMc = directPkg > 0 ? directPkg : cntPkg;
+
+        if (c.isCarriedOver) {
+            const deltaPkg = Math.max(0, rawPkgMc - (c.carriedOverPkgGasMc || 0));
+            if (deltaPkg > 0) {
+                carriedOverPkgMc += deltaPkg;
+                consumedMcSinceCalibration += deltaPkg;
+            }
+            return;
+        }
+
+        brewsTotalCount += 1;
+        const directBrew = parseNum(c.GAS_COTTA);
+        const cntBrew = Math.max(0, parseNum(c.gasBrewCounterCurrent) - parseNum(c.gasBrewCounterPrevious));
+        const brewMc = directBrew > 0 ? directBrew : cntBrew;
+        const totalMc = Math.max(0, computeBrewGasMcForYearTank(c));
+        const d = parseItDate(c.DATA_PROD);
+        const dMs = d.getTime();
+
+        if (totalMc > 0) {
+            brewsWithGasCount += 1;
+            totalBrewMc += brewMc;
+            totalPkgMc += rawPkgMc;
+            consumedMcForCurrentBrews += totalMc;
+
+            if (calibrationMs <= 0 || dMs === 0 || dMs >= calibrationMs) {
+                consumedMcSinceCalibration += totalMc;
+            }
+
+            const mIdx = d.getMonth();
+            if (mIdx >= 0 && mIdx < 12) {
+                empty.monthly[mIdx].brewsWithGas += 1;
+                empty.monthly[mIdx].brewMc += brewMc;
+                empty.monthly[mIdx].pkgMc += rawPkgMc;
+                empty.monthly[mIdx].totalMc += totalMc;
+                empty.monthly[mIdx].litersEq += totalMc / factor;
+            }
+        }
+    });
+
+    const totalConsumedMc = round2(consumedMcForCurrentBrews + carriedOverPkgMc);
+    const totalConsumedLitersEq = round1(totalConsumedMc / factor);
+    const consumedLitersSinceCalibration = consumedMcSinceCalibration / factor;
+    const rawRemainingLiters = (cfg.litriInizialiAnno || 0) + refilledSinceCalibrationLiters - consumedLitersSinceCalibration;
+    const estimatedRemainingLiters = round1(Math.max(0, rawRemainingLiters));
+    const estimatedRemainingMc = round1(estimatedRemainingLiters * factor);
+    const fillPercentOfUsable = round1(Math.min(100, Math.max(0, (estimatedRemainingLiters / usableMaxLiters) * 100)));
+
+    const avgMcPerBrew = brewsWithGasCount > 0 ? round2(consumedMcForCurrentBrews / brewsWithGasCount) : null;
+    const avgLitersPerBrewEq = avgMcPerBrew !== null ? round1(avgMcPerBrew / factor) : null;
+
+    empty.monthly.forEach(m => {
+        m.brewMc = round2(m.brewMc);
+        m.pkgMc = round2(m.pkgMc);
+        m.totalMc = round2(m.totalMc);
+        m.litersEq = round1(m.litersEq);
+    });
+
+    return {
+        ...empty,
+        hasTankData: (cfg.litriInizialiAnno || 0) > 0 || refills.length > 0,
+        refillsCount: refills.length,
+        totalRefilledLiters: round1(totalRefilledLitersAllYear),
+        totalRefilledMc: round1(totalRefilledLitersAllYear * factor),
+        estimatedRemainingLiters,
+        estimatedRemainingMc,
+        fillPercentOfUsable,
+        totalBrewMc: round2(totalBrewMc),
+        totalPkgMc: round2(totalPkgMc),
+        carriedOverPkgMc: round2(carriedOverPkgMc),
+        totalConsumedMc,
+        totalConsumedLitersEq,
+        brewsTotalCount,
+        brewsWithGasCount,
+        brewsWithoutGasCount: Math.max(0, brewsTotalCount - brewsWithGasCount),
+        avgMcPerBrew,
+        avgLitersPerBrewEq,
+    };
+};
+
+// -----------------------------------------------------------------------------
+// SNAPSHOT: BOMBOLE GAS TECNICI (CO2, AZOTO, ARGON)
+// -----------------------------------------------------------------------------
+interface TechGasSnapshotRow {
+    codice: TechGasCode;
+    nome: string;
+    unitaCapacita: 'kg' | 'L';
+    formatoCapacita: number;
+    attivo: boolean;
+    pieneScorta: number;
+    inUsoImpianto: number;
+    vuoteDaRendere: number;
+    totaleATerra: number; // piene + vuote non collegate all'impianto
+    totalePresenti: number; // piene + in uso + vuote
+    consegnateAnno: number;
+    vuotiResiAnno: number;
+    utilizzateBombole: number;
+    utilizzateMassaVol: number;
+}
+
+interface TechGasSnapshot {
+    rows: TechGasSnapshotRow[];
+    totPiene: number;
+    totInUso: number;
+    totVuote: number;
+    totATerra: number;
+    totPresenti: number;
+    totUtilizzateBombole: number;
+    co2KgUsed: number;
+    co2GramsPerLiterPackaged: number | null;
+}
+
+const buildTechGasSnapshot = (data: BreweryData): TechGasSnapshot => {
+    const cfgList = getEffectiveTechGasConfig(data);
+    const logs = data.TECH_GAS_LOGS || [];
+    const totalPackagedLiters = (data.CONFEZIONAMENTO || []).reduce((s, p) => s + (p.LITRI_TOT || 0), 0);
+
+    const usedByCode: Record<TechGasCode, number> = { CO2: 0, AZOTO: 0, ARGON: 0 };
+    const deliveredByCode: Record<TechGasCode, number> = { CO2: 0, AZOTO: 0, ARGON: 0 };
+    const emptyRetByCode: Record<TechGasCode, number> = { CO2: 0, AZOTO: 0, ARGON: 0 };
+
+    logs.forEach(log => {
+        if (log.tipo === 'CAMBIO_BOMBOLA') {
+            usedByCode[log.codice] = (usedByCode[log.codice] || 0) + (log.quantita || 1);
+        } else if (log.tipo === 'CONSEGNA_FORNITORE') {
+            deliveredByCode[log.codice] = (deliveredByCode[log.codice] || 0) + (log.quantita || 0);
+            emptyRetByCode[log.codice] = (emptyRetByCode[log.codice] || 0) + (log.vuotiResi || 0);
+        }
+    });
+
+    const rows: TechGasSnapshotRow[] = cfgList.map(item => {
+        const piene = Math.max(0, Math.round(item.pieneScorta || 0));
+        const inUso = Math.max(0, Math.round(item.inUsoImpianto || 0));
+        const vuote = Math.max(0, Math.round(item.vuoteDaRendere || 0));
+        const usedCyl = Math.max(0, Math.round(usedByCode[item.codice] || 0));
+        return {
+            codice: item.codice,
+            nome: item.nome,
+            unitaCapacita: item.unitaCapacita,
+            formatoCapacita: item.formatoCapacita || 0,
+            attivo: item.attivo !== false,
+            pieneScorta: piene,
+            inUsoImpianto: inUso,
+            vuoteDaRendere: vuote,
+            totaleATerra: piene + vuote,
+            totalePresenti: piene + inUso + vuote,
+            consegnateAnno: Math.max(0, Math.round(deliveredByCode[item.codice] || 0)),
+            vuotiResiAnno: Math.max(0, Math.round(emptyRetByCode[item.codice] || 0)),
+            utilizzateBombole: usedCyl,
+            utilizzateMassaVol: round1(usedCyl * (item.formatoCapacita || 0)),
+        };
+    });
+
+    const co2Row = rows.find(r => r.codice === 'CO2');
+    const co2KgUsed = co2Row ? co2Row.utilizzateMassaVol : 0;
+    const co2GramsPerLiterPackaged =
+        totalPackagedLiters > 0 && co2KgUsed > 0
+            ? round1((co2KgUsed * 1000) / totalPackagedLiters)
+            : null;
+
+    return {
+        rows,
+        totPiene: rows.reduce((s, r) => s + r.pieneScorta, 0),
+        totInUso: rows.reduce((s, r) => s + r.inUsoImpianto, 0),
+        totVuote: rows.reduce((s, r) => s + r.vuoteDaRendere, 0),
+        totATerra: rows.reduce((s, r) => s + r.totaleATerra, 0),
+        totPresenti: rows.reduce((s, r) => s + r.totalePresenti, 0),
+        totUtilizzateBombole: rows.reduce((s, r) => s + r.utilizzateBombole, 0),
+        co2KgUsed,
+        co2GramsPerLiterPackaged,
+    };
 };
 
 const renderStockLocationTable = (items: BeerStockItem[], emptyText: string): { html: string; units: number; liters: number } => {
@@ -940,6 +1355,42 @@ export const printYearEndReportPdf = (
             `)
             .join('');
 
+    // Birre Semi-Lavorate nei fermentatori (non ancora confezionate a chiusura anno)
+    const semiFinished = buildSemiFinishedSnapshot(data);
+    const semiFinishedRowsHtml =
+        semiFinished.rows.length === 0
+            ? `<tr><td colspan="6" class="center muted" style="padding:12px;">Nessuna birra semi-lavorata presente nei fermentatori a chiusura anno.</td></tr>`
+            : semiFinished.rows
+                  .map(row => {
+                      const partialNote =
+                          row.litriGiaConfezionati > 0
+                              ? `<div class="tiny-muted">su ${fmtNum(row.litriTotaliLotto, 1)} L (${fmtNum(row.litriGiaConfezionati, 1)} L già conf.)</div>`
+                              : '';
+                      const carryNote = row.isCarriedOver
+                          ? `<div class="tiny-muted">riportato da ${escapeHtml(row.carriedOverFromYear || prevYearLabel)}</div>`
+                          : '';
+                      const styleNote = row.style
+                          ? `<div class="tiny-muted">${escapeHtml(row.style)}</div>`
+                          : '';
+                      const capNote = row.fermenterCapacity
+                          ? `<div class="tiny-muted">cap. ${fmtNum(row.fermenterCapacity, 0)} L</div>`
+                          : '';
+                      return `
+                        <tr>
+                            <td class="bold">${escapeHtml(row.fermentatore)}${capNote}</td>
+                            <td class="mono center">${escapeHtml(row.lotto)}${carryNote}</td>
+                            <td>
+                                <span class="bold">${escapeHtml(row.cliente)}</span>
+                                <div class="tiny-muted">${row.isInternal ? 'Birrificio Centrale' : 'Conto Terzi'}</div>
+                            </td>
+                            <td class="bold">${escapeHtml(row.nomeBirra)}${styleNote}</td>
+                            <td class="center">${escapeHtml(row.dataProd)}</td>
+                            <td class="num bold">${fmtNum(row.litriResidui, 1)} L${partialNote}</td>
+                        </tr>
+                    `;
+                  })
+                  .join('');
+
     // -------------------------------------------------------------------------
     // 3. ANDAMENTO VENDITE (SOLO LITRI, BIRRE E FORMATI — ZERO PREZZI / ZERO €)
     // -------------------------------------------------------------------------
@@ -1071,14 +1522,17 @@ export const printYearEndReportPdf = (
         .join('');
 
     const rawCategoryDetailHtml = rawCategories
-        .filter(cat => cat.items.length > 0)
+        .filter(cat => cat.items.length > 0 || cat.category === 'ETICHETTE')
         .map(cat => {
-            const rows = cat.items
-                .map(it => {
-                    const mergedNote = it.mergedMembers.length > 1
-                        ? `<div class="tiny-muted">Voci unite: ${escapeHtml(it.mergedMembers.join(', '))}</div>`
-                        : '';
-                    return `
+            const rows =
+                cat.items.length === 0
+                    ? `<tr><td colspan="7" class="center muted" style="padding:10px;">Nessuna voce in giacenza o movimentata nell'anno per ${escapeHtml(cat.category)}.</td></tr>`
+                    : cat.items
+                          .map(it => {
+                              const mergedNote = it.mergedMembers.length > 1
+                                  ? `<div class="tiny-muted">Voci unite: ${escapeHtml(it.mergedMembers.join(', '))}</div>`
+                                  : '';
+                              return `
                         <tr>
                             <td>
                                 <span class="bold">${escapeHtml(it.displayName)}</span>
@@ -1092,8 +1546,8 @@ export const printYearEndReportPdf = (
                             <td class="num muted">${it.usedOtherQty > 0 ? fmtNum(it.usedOtherQty, cat.decimals) : '—'}</td>
                         </tr>
                     `;
-                })
-                .join('');
+                          })
+                          .join('');
 
             return `
                 <div class="sub-block">
@@ -1104,7 +1558,7 @@ export const printYearEndReportPdf = (
                     <table>
                         <thead>
                             <tr>
-                                <th>Tipologia / Prodotto</th>
+                                <th>${cat.category === 'ETICHETTE' ? 'Birra — Formato Etichetta' : 'Tipologia / Prodotto'}</th>
                                 <th style="width:92px;" class="num">A Terra (${escapeHtml(cat.unitLabel)})</th>
                                 <th style="width:65px;" class="center">Ordini</th>
                                 <th style="width:92px;" class="num">Caricato (${escapeHtml(cat.unitLabel)})</th>
@@ -1115,7 +1569,9 @@ export const printYearEndReportPdf = (
                         </thead>
                         <tbody>
                             ${rows}
-                            <tr class="total-row">
+                            ${
+                                cat.items.length > 0
+                                    ? `<tr class="total-row">
                                 <td>TOTALE ${escapeHtml(cat.category)}</td>
                                 <td class="num">${fmtNum(cat.totalStock, cat.decimals)}</td>
                                 <td class="center">${fmtInt(cat.totalOrdersCount)}</td>
@@ -1123,10 +1579,83 @@ export const printYearEndReportPdf = (
                                 <td class="num">${fmtNum(cat.totalUsed, cat.decimals)}</td>
                                 <td class="num">${fmtNum(round2(cat.items.reduce((s, i) => s + i.usedBrewQty, 0)), cat.decimals)}</td>
                                 <td class="num">${fmtNum(round2(cat.items.reduce((s, i) => s + i.usedOtherQty, 0)), cat.decimals)}</td>
-                            </tr>
+                            </tr>`
+                                    : ''
+                            }
                         </tbody>
                     </table>
                 </div>
+            `;
+        })
+        .join('');
+
+    // -------------------------------------------------------------------------
+    // 5. CONSUMI GAS (GPL / METANO) & BOMBOLE GAS TECNICI (CO2, AZOTO, ARGON)
+    // -------------------------------------------------------------------------
+    const currGas = buildGasSnapshot(data);
+    const prevGas = buildGasSnapshot(prevYearData);
+    const hasPrevGas = prevGas.totalConsumedMc > 0;
+
+    const maxMonthlyGasMc = Math.max(
+        1,
+        ...currGas.monthly.map(m => m.totalMc),
+        ...(hasPrevGas ? prevGas.monthly.map(m => m.totalMc) : [0])
+    );
+
+    const monthlyGasRowsHtml = currGas.monthly
+        .map((m, idx) => {
+            const pMc = prevGas.monthly[idx]?.totalMc || 0;
+            const brewW = Math.round((m.brewMc / maxMonthlyGasMc) * 100);
+            const pkgW = Math.round((m.pkgMc / maxMonthlyGasMc) * 100);
+            return `
+                <tr>
+                    <td class="bold">${m.month}</td>
+                    <td class="center">${m.brewsWithGas > 0 ? m.brewsWithGas : '—'}</td>
+                    <td class="num">${m.brewMc > 0 ? `${fmtNum(m.brewMc, 1)} m³` : '—'}</td>
+                    <td class="num">${m.pkgMc > 0 ? `${fmtNum(m.pkgMc, 1)} m³` : '—'}</td>
+                    <td class="num bold">${m.totalMc > 0 ? `${fmtNum(m.totalMc, 1)} m³` : '—'}</td>
+                    ${currGas.gasType === 'gpl' ? `<td class="num muted">${m.litersEq > 0 ? `${fmtNum(m.litersEq, 1)} L` : '—'}</td>` : ''}
+                    ${hasPrevGas ? `<td class="num muted">${pMc > 0 ? `${fmtNum(pMc, 1)} m³` : '—'}</td><td class="center">${renderPctOnly(m.totalMc, pMc, hasPrevGas)}</td>` : ''}
+                    <td style="width:110px;">
+                        <div class="bar-track">
+                            ${brewW > 0 ? `<div class="bar-gas-brew" style="width:${brewW}%;"></div>` : ''}
+                            ${pkgW > 0 ? `<div class="bar-gas-pkg" style="width:${pkgW}%;"></div>` : ''}
+                        </div>
+                    </td>
+                </tr>
+            `;
+        })
+        .join('');
+
+    const techGas = buildTechGasSnapshot(data);
+    const techGasRowsHtml = techGas.rows
+        .map(row => {
+            const inactiveNote =
+                !row.attivo && row.totalePresenti === 0 && row.utilizzateBombole === 0 && row.consegnateAnno === 0
+                    ? '<div class="tiny-muted">Non attivo in configurazione</div>'
+                    : '';
+            const usedDetail =
+                row.utilizzateBombole > 0
+                    ? `<strong>${fmtInt(row.utilizzateBombole)} bomb.</strong><div class="tiny-muted">≈ ${fmtNum(row.utilizzateMassaVol, 0)} ${escapeHtml(row.unitaCapacita)}</div>`
+                    : '<span class="muted">0 bomb.</span>';
+            const delivDetail =
+                row.consegnateAnno > 0 || row.vuotiResiAnno > 0
+                    ? `${fmtInt(row.consegnateAnno)} piene<div class="tiny-muted">vuoti resi: ${fmtInt(row.vuotiResiAnno)}</div>`
+                    : '<span class="muted">—</span>';
+            return `
+                <tr>
+                    <td>
+                        <span class="bold">${escapeHtml(row.nome)}</span>
+                        ${inactiveNote}
+                    </td>
+                    <td class="center mono">${fmtNum(row.formatoCapacita, 0)} ${escapeHtml(row.unitaCapacita)}</td>
+                    <td class="num bold">${fmtInt(row.pieneScorta)}</td>
+                    <td class="num">${fmtInt(row.inUsoImpianto)}</td>
+                    <td class="num">${fmtInt(row.vuoteDaRendere)}</td>
+                    <td class="num bold">${fmtInt(row.totaleATerra)}<div class="tiny-muted">tot. presenti: ${fmtInt(row.totalePresenti)}</div></td>
+                    <td class="center">${delivDetail}</td>
+                    <td class="center">${usedDetail}</td>
+                </tr>
             `;
         })
         .join('');
@@ -1171,16 +1700,16 @@ export const printYearEndReportPdf = (
 
         .toc-strip {
             display: grid;
-            grid-template-columns: repeat(4, 1fr);
+            grid-template-columns: repeat(5, 1fr);
             gap: 6px;
             margin-bottom: 14px;
             padding: 7px 8px;
             background: #f8fafc;
             border: 1px solid #cbd5e1;
             border-radius: 4px;
-            font-size: 8.5px;
+            font-size: 8px;
         }
-        .toc-item strong { display: block; color: #0f172a; font-size: 9px; }
+        .toc-item strong { display: block; color: #0f172a; font-size: 8.6px; }
         .toc-item span { color: #64748b; }
 
         .section-banner {
@@ -1283,6 +1812,8 @@ export const printYearEndReportPdf = (
         .bar-track { display: flex; width: 100%; height: 9px; background: #e2e8f0; border-radius: 2px; overflow: hidden; }
         .bar-int { background: #0f766e; height: 100%; }
         .bar-bf { background: #2563eb; height: 100%; }
+        .bar-gas-brew { background: #d97706; height: 100%; }
+        .bar-gas-pkg { background: #64748b; height: 100%; }
         .legend-row { display: flex; gap: 14px; font-size: 8px; color: #475569; margin: -2px 0 6px 0; align-items: center; }
         .legend-dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
 
@@ -1318,10 +1849,11 @@ export const printYearEndReportPdf = (
     </div>
 
     <div class="toc-strip">
-        <div class="toc-item"><strong>1. Produzione</strong><span>Birrificio vs Conto Terzi, Birre e Trend</span></div>
-        <div class="toc-item"><strong>2. Birra Finita</strong><span>Cella Centrale + Cella Birrificio</span></div>
+        <div class="toc-item"><strong>1. Produzione</strong><span>Birrificio vs Terzi, Birre e Trend</span></div>
+        <div class="toc-item"><strong>2. Birra &amp; Semi-Lav.</strong><span>Celle &amp; Fermentatori Occupati</span></div>
         <div class="toc-item"><strong>3. Vendite (Volumi)</strong><span>Litri Netti, Birre e Formati (No €)</span></div>
-        <div class="toc-item"><strong>4. Materie Prime</strong><span>A Terra, Ordini e Utilizzo per Categoria</span></div>
+        <div class="toc-item"><strong>4. Materie Prime</strong><span>A Terra, Ordini, Etichette e Uso</span></div>
+        <div class="toc-item"><strong>5. Gas &amp; Bombole</strong><span>GPL/Metano, CO₂, Azoto e Argon</span></div>
     </div>
 
     <!-- =================================================================== -->
@@ -1446,11 +1978,11 @@ export const printYearEndReportPdf = (
     <!-- =================================================================== -->
     <div class="page-break"></div>
     <div class="section-banner">
-        <h2>2. Situazione Magazzino Birra Finita</h2>
-        <span class="sec-sub">Cella Frigo Centrale &amp; Cella Momentanea in Birrificio — al ${escapeHtml(generatedAt)}</span>
+        <h2>2. Situazione Birra Finita &amp; Semi-Lavorati in Cantina</h2>
+        <span class="sec-sub">Cella Centrale, Cella Birrificio &amp; Fermentatori Occupati — Chiusura Anno ${escapeHtml(year)}</span>
     </div>
 
-    <div class="kpi-grid kpi-3">
+    <div class="kpi-grid kpi-4">
         <div class="kpi-card kpi-int">
             <div class="kpi-label">Cella Frigo Centrale (Pronto Vendita)</div>
             <div class="kpi-value">${fmtNum(centralStockRendered.liters, 1)} L</div>
@@ -1465,6 +1997,11 @@ export const printYearEndReportPdf = (
             <div class="kpi-label">Totale Birra Finita in Giacenza</div>
             <div class="kpi-value">${fmtNum(totalStockLiters, 1)} L</div>
             <div class="kpi-sub">${fmtHl(totalStockLiters)} hL • ${fmtInt(totalStockUnits)} pz complessivi</div>
+        </div>
+        <div class="kpi-card kpi-slate">
+            <div class="kpi-label">Semi-Lavorati in Fermentatori</div>
+            <div class="kpi-value">${fmtNum(semiFinished.totalRemainingLiters, 1)} L</div>
+            <div class="kpi-sub">${fmtHl(semiFinished.totalRemainingLiters)} hL • ${semiFinished.totalLotsCount} lotti • ${semiFinished.occupiedFermentersCount} ferm.</div>
         </div>
     </div>
 
@@ -1541,6 +2078,34 @@ export const printYearEndReportPdf = (
                         <td colspan="5">TOTALE CELLA BIRRIFICIO</td>
                         <td class="num">${fmtInt(cellarStockRendered.units)}</td>
                         <td class="num">${fmtNum(cellarStockRendered.liters, 1)} L</td>
+                    </tr>`
+                    : ''
+            }
+        </tbody>
+    </table>
+
+    <div class="sub-title">2D. Birre Semi-Lavorate in Cantina (Fermentatori Occupati Non Confezionati)</div>
+    <div class="info-note">
+        <strong>Nota contabile/operativa:</strong> i lotti elencati qui sotto sono fisicamente ancora presenti nei fermentatori alla chiusura dell'anno ${escapeHtml(year)} (non ancora interamente confezionati). I volumi dei lotti brassati nel ${escapeHtml(year)} risultano <strong>già inclusi nei litri prodotti annui di Sezione 1</strong> e sono riportati separatamente dal totale birra finita per evitare doppi conteggi.
+    </div>
+    <table>
+        <thead>
+            <tr>
+                <th style="width:102px;">Fermentatore</th>
+                <th style="width:96px;" class="center">Lotto</th>
+                <th style="width:128px;">Cliente / Proprietà</th>
+                <th>Nome Birra</th>
+                <th style="width:74px;" class="center">Data Prod.</th>
+                <th style="width:118px;" class="num">Litraggio Semi-Lav.</th>
+            </tr>
+        </thead>
+        <tbody>
+            ${semiFinishedRowsHtml}
+            ${
+                semiFinished.rows.length > 0
+                    ? `<tr class="total-row">
+                        <td colspan="5">TOTALE SEMI-LAVORATI IN CANTINA (${semiFinished.totalLotsCount} lotti • ${semiFinished.occupiedFermentersCount} fermentatori occupati)</td>
+                        <td class="num">${fmtNum(semiFinished.totalRemainingLiters, 1)} L (${fmtHl(semiFinished.totalRemainingLiters)} hL)</td>
                     </tr>`
                     : ''
             }
@@ -1655,12 +2220,12 @@ export const printYearEndReportPdf = (
     <!-- =================================================================== -->
     <div class="page-break"></div>
     <div class="section-banner">
-        <h2>4. Magazzino Materie Prime &amp; Imballaggi</h2>
+        <h2>4. Magazzino Materie Prime, Imballaggi &amp; Etichette</h2>
         <span class="sec-sub">Giacenze a terra, ordini effettuati e utilizzo annuo per macro categoria — Anno ${escapeHtml(year)}</span>
     </div>
 
     <div class="info-note">
-        <strong>Criteri di calcolo:</strong> <em>A Terra</em> = giacenza residua attuale da magazzino. <em>Ordini Anno</em> = numero di carichi/fatture fornitore distinti registrati nel ${escapeHtml(year)} (esclusi i riporti di apertura anno precedente). <em>Usato Tot.</em> = somma degli scarichi reali dell'anno (separati tra impiego in cotte e altri scarichi/confezionamento). Le eventuali voci unificate per parola chiave nel resoconto magazzino sono mantenute accorpate.
+        <strong>Criteri di calcolo:</strong> <em>A Terra</em> = giacenza residua attuale da magazzino (incluse <strong>Etichette</strong> suddivise per birra e formato 33CL/50CL/75CL). <em>Ordini Anno</em> = numero di carichi/fatture fornitore distinti registrati nel ${escapeHtml(year)} (esclusi i riporti di apertura anno precedente). <em>Usato Tot.</em> = somma degli scarichi reali dell'anno (separati tra impiego in cotte e altri scarichi/confezionamento). Le eventuali voci unificate per parola chiave nel resoconto magazzino sono mantenute accorpate.
     </div>
 
     <div class="sub-title">4A. Riepilogo Generale per Macro Categoria</div>
@@ -1681,8 +2246,144 @@ export const printYearEndReportPdf = (
         </tbody>
     </table>
 
-    <div class="sub-title">4B. Dettaglio per Macro Categoria e Tipologia Prodotto</div>
+    <div class="sub-title">4B. Dettaglio per Macro Categoria e Tipologia Prodotto (Incluse Etichette)</div>
     ${rawCategoryDetailHtml || '<p class="muted">Nessun movimento o giacenza materie prime per questo anno.</p>'}
+
+    <!-- =================================================================== -->
+    <!-- SEZIONE 5: CONSUMI GAS (GPL / METANO) & BOMBOLE CO2 / AZOTO / ARGON -->
+    <!-- =================================================================== -->
+    <div class="page-break"></div>
+    <div class="section-banner">
+        <h2>5. Consumi Gas (${escapeHtml(currGas.gasLabel)}) &amp; Bombole Gas Tecnici</h2>
+        <span class="sec-sub">Consumo annuo, media a cotta e giacenze bombole CO₂, Azoto e Argon — Anno ${escapeHtml(year)}</span>
+    </div>
+
+    <div class="kpi-grid kpi-4">
+        <div class="kpi-card kpi-accent">
+            <div class="kpi-label">Consumo ${escapeHtml(currGas.gasLabel)} Annuo</div>
+            <div class="kpi-value">${fmtNum(currGas.totalConsumedMc, 1)} m³</div>
+            <div class="kpi-sub">${currGas.gasType === 'gpl' ? `≈ ${fmtNum(currGas.totalConsumedLitersEq, 0)} L eq.` : 'Contatore metano'}${hasPrevGas ? ` • ${renderPctOnly(currGas.totalConsumedMc, prevGas.totalConsumedMc, hasPrevGas)}` : ''}</div>
+        </div>
+        <div class="kpi-card kpi-int">
+            <div class="kpi-label">Media Consumo a Cotta</div>
+            <div class="kpi-value">${currGas.avgMcPerBrew !== null ? `${fmtNum(currGas.avgMcPerBrew, 2)} m³` : 'N/D'}</div>
+            <div class="kpi-sub">${currGas.avgLitersPerBrewEq !== null && currGas.gasType === 'gpl' ? `≈ ${fmtNum(currGas.avgLitersPerBrewEq, 1)} L eq. • ` : ''}su ${currGas.brewsWithGasCount} cotte rilevate</div>
+        </div>
+        <div class="kpi-card kpi-bf">
+            <div class="kpi-label">Bombole CO₂ Utilizzate</div>
+            <div class="kpi-value">${fmtInt(techGas.rows.find(r => r.codice === 'CO2')?.utilizzateBombole || 0)} bomb.</div>
+            <div class="kpi-sub">≈ ${fmtNum(techGas.co2KgUsed, 0)} kg${techGas.co2GramsPerLiterPackaged !== null ? ` • ${fmtNum(techGas.co2GramsPerLiterPackaged, 1)} g/L conf.` : ''}</div>
+        </div>
+        <div class="kpi-card kpi-slate">
+            <div class="kpi-label">Bombole a Terra (Chiusura)</div>
+            <div class="kpi-value">${fmtInt(techGas.totATerra)} bomb.</div>
+            <div class="kpi-sub">Piene: ${fmtInt(techGas.totPiene)} • Vuote: ${fmtInt(techGas.totVuote)} • In uso: ${fmtInt(techGas.totInUso)}</div>
+        </div>
+    </div>
+
+    <div class="sub-title">5A. Consumo Gas ${escapeHtml(currGas.gasLabel)} Mensile (Sala Cotte &amp; Confezionamento)</div>
+    <div class="legend-row">
+        <span><i class="legend-dot" style="background:#d97706;"></i>Gas Fase Cotta</span>
+        <span><i class="legend-dot" style="background:#64748b;"></i>Gas Confezionamento</span>
+        ${currGas.gasType === 'gpl' ? `<span class="muted">Conversione attiva: 1 L liquido = ${fmtNum(currGas.factorLitersToMc, 3)} m³ gas</span>` : ''}
+    </div>
+    <table>
+        <thead>
+            <tr>
+                <th style="width:45px;">Mese</th>
+                <th style="width:62px;" class="center">Cotte Gas</th>
+                <th style="width:84px;" class="num">Gas Cotta</th>
+                <th style="width:84px;" class="num">Gas Conf.</th>
+                <th style="width:86px;" class="num">Totale (m³)</th>
+                ${currGas.gasType === 'gpl' ? '<th style="width:76px;" class="num">Litri Eq.</th>' : ''}
+                ${hasPrevGas ? `<th style="width:76px;" class="num">Anno ${escapeHtml(prevYearLabel)}</th><th style="width:62px;" class="center">YoY %</th>` : ''}
+                <th style="width:110px;" class="center">Distribuzione</th>
+            </tr>
+        </thead>
+        <tbody>
+            ${monthlyGasRowsHtml}
+            <tr class="total-row">
+                <td>TOTALE</td>
+                <td class="center">${currGas.brewsWithGasCount}</td>
+                <td class="num">${fmtNum(currGas.totalBrewMc, 1)} m³</td>
+                <td class="num">${fmtNum(currGas.totalPkgMc, 1)} m³${currGas.carriedOverPkgMc > 0 ? `<div class="tiny-muted">+${fmtNum(currGas.carriedOverPkgMc, 1)} rip.</div>` : ''}</td>
+                <td class="num">${fmtNum(currGas.totalConsumedMc, 1)} m³</td>
+                ${currGas.gasType === 'gpl' ? `<td class="num">${fmtNum(currGas.totalConsumedLitersEq, 0)} L</td>` : ''}
+                ${hasPrevGas ? `<td class="num">${fmtNum(prevGas.totalConsumedMc, 1)} m³</td><td class="center">${renderPctOnly(currGas.totalConsumedMc, prevGas.totalConsumedMc, hasPrevGas)}</td>` : ''}
+                <td class="center">${currGas.avgMcPerBrew !== null ? `Ø ${fmtNum(currGas.avgMcPerBrew, 1)} m³` : '—'}</td>
+            </tr>
+        </tbody>
+    </table>
+
+    ${
+        currGas.carriedOverPkgMc > 0 || currGas.brewsWithoutGasCount > 0
+            ? `<div class="info-note">
+                ${currGas.carriedOverPkgMc > 0 ? `<strong>Lotti riportati anno prec.:</strong> inclusi nel consumo totale annuo <strong>${fmtNum(currGas.carriedOverPkgMc, 1)} m³</strong> di gas confezionamento su lotti aperti nell'anno precedente (esclusi dal calcolo della media a cotta). ` : ''}
+                ${currGas.brewsWithoutGasCount > 0 ? `<strong>Completezza letture:</strong> la media a cotta è calcolata sulle sole <strong>${currGas.brewsWithGasCount}</strong> cotte dell'anno con consumo registrato (${currGas.brewsWithoutGasCount} cotte risultano prive di lettura gas).` : ''}
+            </div>`
+            : ''
+    }
+
+    ${
+        currGas.gasType === 'gpl' && currGas.hasTankData
+            ? `
+        <div class="sub-title">5B. Riepilogo Cisterna GPL a Chiusura Anno (Volumi)</div>
+        <table>
+            <thead>
+                <tr>
+                    <th>${currGas.dataTaratura ? `Livello da Taratura (${escapeHtml(currGas.dataTaratura)})` : 'Giacenza Iniziale Anno'}</th>
+                    <th class="center">Rifornimenti Anno</th>
+                    <th class="num">Totale Caricato</th>
+                    <th class="num">Consumo Stimato Anno</th>
+                    <th class="num">Residuo Stimato Chiusura</th>
+                    <th class="center">% Riemp. Utile</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td class="num bold">${fmtNum(currGas.initialTankLiters, 0)} L</td>
+                    <td class="center">${fmtInt(currGas.refillsCount)}</td>
+                    <td class="num">${fmtNum(currGas.totalRefilledLiters, 0)} L (${fmtNum(currGas.totalRefilledMc, 1)} m³)</td>
+                    <td class="num">${fmtNum(currGas.totalConsumedLitersEq, 0)} L (${fmtNum(currGas.totalConsumedMc, 1)} m³)</td>
+                    <td class="num bold">${fmtNum(currGas.estimatedRemainingLiters, 0)} L (${fmtNum(currGas.estimatedRemainingMc, 1)} m³)</td>
+                    <td class="center bold">${fmtNum(currGas.fillPercentOfUsable, 1)}%</td>
+                </tr>
+            </tbody>
+        </table>
+    `
+            : ''
+    }
+
+    <div class="sub-title">${currGas.gasType === 'gpl' && currGas.hasTankData ? '5C.' : '5B.'} Giacenze e Utilizzo Bombole Gas Tecnici (CO₂, Azoto, Argon)</div>
+    <div class="info-note">
+        <strong>Criteri di conteggio bombole:</strong> <em>Totale a Terra</em> = somma fisica delle bombole non collegate (Piene di scorta + Vuote da rendere). Tra parentesi/sotto-riga è indicato anche il totale complessivo presente in birrificio includendo le bombole <em>In Uso su Impianto</em>. <em>Utilizzate Anno</em> = numero di cambi bombola registrati nell'esercizio ${escapeHtml(year)} con equivalente in kg/L.
+    </div>
+    <table>
+        <thead>
+            <tr>
+                <th>Gas Tecnico</th>
+                <th style="width:62px;" class="center">Formato</th>
+                <th style="width:68px;" class="num">Piene a Terra</th>
+                <th style="width:64px;" class="num">In Uso Imp.</th>
+                <th style="width:68px;" class="num">Vuote a Terra</th>
+                <th style="width:86px;" class="num">Tot. a Terra</th>
+                <th style="width:88px;" class="center">Consegne Anno</th>
+                <th style="width:98px;" class="center">Utilizzate Anno</th>
+            </tr>
+        </thead>
+        <tbody>
+            ${techGasRowsHtml}
+            <tr class="total-row">
+                <td colspan="2">TOTALE BOMBOLE</td>
+                <td class="num">${fmtInt(techGas.totPiene)}</td>
+                <td class="num">${fmtInt(techGas.totInUso)}</td>
+                <td class="num">${fmtInt(techGas.totVuote)}</td>
+                <td class="num">${fmtInt(techGas.totATerra)} (pres: ${fmtInt(techGas.totPresenti)})</td>
+                <td class="center">${fmtInt(techGas.rows.reduce((s, r) => s + r.consegnateAnno, 0))} piene</td>
+                <td class="center">${fmtInt(techGas.totUtilizzateBombole)} bomb.</td>
+            </tr>
+        </tbody>
+    </table>
 
     <div class="sign-grid">
         <div class="sign-box">

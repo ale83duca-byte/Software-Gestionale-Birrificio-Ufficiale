@@ -13,6 +13,7 @@ export interface Movement {
 }
 
 export interface PriceDBItem {
+    TIPOLOGIA?: string;
     NOME: string;
     MARCA: string;
     FORNITORE: string;
@@ -73,6 +74,7 @@ export interface BrewHeader {
   costAnalysisEpalCount?: number;
   isCostAnalysisClosed?: boolean;
   costAnalysisUseLabels?: boolean;
+  costAnalysisCustomLabelPrice?: number;
   savedCostAnalysis?: {
     rawMaterialsCosts: any;
     otherCosts: any;
@@ -136,6 +138,12 @@ export interface PackagingData {
   initialLocation?: BeerStorageLocation;
   giorniRifermentazione?: number;
   dataProntaTrasferimento?: string;
+  labelsSkippedExternal?: boolean;
+  labelFormatUsed?: string;
+  labelsQtyUsed?: number;
+  unlabeledQty?: number;
+  labelingCompleted?: boolean;
+  labelingCompletedDate?: string;
 }
 
 export interface FermenterConfig {
@@ -228,6 +236,7 @@ export interface QuotePackaging {
     costoContenitore: string;
     costoScatola: string;
     costoTappo: string;
+    costoEtichetta?: string;
 }
 
 export interface Quote {

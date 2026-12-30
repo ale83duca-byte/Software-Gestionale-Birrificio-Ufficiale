@@ -4,9 +4,10 @@ import { getBreweryData, getSheetData, deleteMovementsByInvoiceAndSync, saveData
 import { togglePlannedBrewStatus, scaleRecipeIngredients } from '../services/calendarService';
 import type { BrewHeader, FermentationDataPoint, PackagingData, Movement, WarehouseItem, FermenterConfig, Cliente, Birra, RawWarehouseItem, PlannedBrew, BeerStorageLocation, BreweryData } from '../types';
 import { TrashIcon, PlusIcon, ArrowUturnLeftIcon, PencilIcon, CheckIcon, XMarkIcon } from './icons';
-import { CONFIG_PACKAGING } from '../constants';
+import { CONFIG_PACKAGING, getLabelFormatFromPackagingFormat } from '../constants';
 import { FermentationChart } from './FermentationChart';
 import { Modal } from './Modal';
+import { CompleteLabelingModal } from './CompleteLabelingModal';
 import { useToast } from '../hooks/useToast';
 import { exportBrewSheetToExcel } from '../utils/excelExport';
 import { useTranslation } from '../i18n';
@@ -216,6 +217,7 @@ const BrewPage: React.FC<BrewPageProps> = ({
         }));
 
         normalizedMovements.forEach(m => {
+            if ((m.TIPOLOGIA || '').toUpperCase().trim() === 'ETICHETTE') return;
             if (m.NOME) {
                 const lotto = m.LOTTO_FORNITORE || 'NESSUN_LOTTO';
                 const key = `${m.NOME}|${m.MARCA}|${m.FORNITORE}|${lotto}`;
@@ -1003,6 +1005,43 @@ const BrewPage: React.FC<BrewPageProps> = ({
     const [pkgRefermentationDays, setPkgRefermentationDays] = useState<string>('14');
     const [editingTmcRowKey, setEditingTmcRowKey] = useState<string | null>(null);
     const [editingTmcIsoValue, setEditingTmcIsoValue] = useState<string>('');
+    const [skipInternalLabels, setSkipInternalLabels] = useState(false);
+    const [selectedLabelLotKey, setSelectedLabelLotKey] = useState('');
+    const [labelsQtyInput, setLabelsQtyInput] = useState('');
+    const [unlabeledQtyInput, setUnlabeledQtyInput] = useState('');
+    const [completeLabelingTarget, setCompleteLabelingTarget] = useState<LocalPackagingData | null>(null);
+
+    const isInternalBatch = useMemo(() => isInternalOwner(breweryDataSnapshot, header.CLIENTE), [breweryDataSnapshot, header.CLIENTE]);
+    const isBottlePkgFormat = pkgInput.formato.includes("BOTT");
+    const preferredLabelFmt = useMemo(() => getLabelFormatFromPackagingFormat(pkgInput.formato), [pkgInput.formato]);
+
+    const availableInternalLabelLots = useMemo(() => {
+        if (!isInternalBatch || !header.NOME_BIRRA) return [];
+        const targetBeer = header.NOME_BIRRA.toUpperCase().trim();
+        const stockMap = new Map<string, { marca: string; fornitore: string; lotto: string; giacenza: number }>();
+
+        allMovements.forEach(m => {
+            if ((m.TIPOLOGIA || '').toUpperCase().trim() !== 'ETICHETTE') return;
+            if ((m.NOME || '').toUpperCase().trim() !== targetBeer) return;
+            const marca = (m.MARCA || '').toUpperCase().trim();
+            const fornitore = (m.FORNITORE || '').toUpperCase().trim();
+            const lotto = (m.LOTTO_FORNITORE || '').toUpperCase().trim() || 'NESSUN_LOTTO';
+            const key = `${marca}|${fornitore}|${lotto}`;
+            const existing = stockMap.get(key) || { marca, fornitore, lotto, giacenza: 0 };
+            existing.giacenza += m.KG_LITRI_PZ;
+            stockMap.set(key, existing);
+        });
+
+        return Array.from(stockMap.entries())
+            .filter(([, val]) => val.giacenza >= 1)
+            .map(([key, val]) => ({ key, ...val }))
+            .sort((a, b) => {
+                const aMatch = preferredLabelFmt && a.marca === preferredLabelFmt ? 0 : 1;
+                const bMatch = preferredLabelFmt && b.marca === preferredLabelFmt ? 0 : 1;
+                if (aMatch !== bMatch) return aMatch - bMatch;
+                return a.marca.localeCompare(b.marca) || a.fornitore.localeCompare(b.fornitore);
+            });
+    }, [allMovements, isInternalBatch, header.NOME_BIRRA, preferredLabelFmt]);
 
     const startEditingTmc = (pkg: LocalPackagingData, rowKey: string) => {
         let isoVal = '';
@@ -1080,8 +1119,18 @@ const BrewPage: React.FC<BrewPageProps> = ({
     useEffect(() => {
         setPkgMaterialSelections({});
         setSelectedCapName('');
+        setSkipInternalLabels(false);
+        setLabelsQtyInput('');
+        setUnlabeledQtyInput('');
         setUseReturnableSteelKeg(Boolean(parseSteelKegFormat(pkgInput.formato)));
-    }, [pkgInput.formato, useCartons]);
+        if (pkgInput.formato.includes('BOTT') && availableInternalLabelLots.length > 0) {
+            const pref = getLabelFormatFromPackagingFormat(pkgInput.formato);
+            const match = availableInternalLabelLots.find(l => pref && l.marca === pref);
+            setSelectedLabelLotKey(match ? match.key : availableInternalLabelLots[0].key);
+        } else {
+            setSelectedLabelLotKey('');
+        }
+    }, [pkgInput.formato, useCartons, availableInternalLabelLots]);
 
     const requiredPackagingMaterials = useMemo(() => {
         if (!pkgInput.formato) return [];
@@ -1158,14 +1207,89 @@ const BrewPage: React.FC<BrewPageProps> = ({
             fabbisogni.push({ NOME: selectedCapName, TIPOLOGIA: 'TAPPI', QTA: qta, lotto: capLotto, marca: capInfo.marca, fornitore: capInfo.fornitore });
         }
 
+        // 4. Etichette (solo Birrificio Centrale + formato bottiglia)
+        let labelsQtyUsed: number | undefined = undefined;
+        let labelFormatUsed: string | undefined = undefined;
+        let unlabeledQty = 0;
+        let labelingCompleted: boolean | undefined = undefined;
+
+        const shouldHandleInternalLabels = isInternalBatch && formato.includes("BOTT");
+        if (shouldHandleInternalLabels) {
+            if (skipInternalLabels) {
+                unlabeledQty = 0;
+                labelingCompleted = true;
+            } else {
+                const parsedLabelsQty = labelsQtyInput.trim() === '' ? 0 : parseInt(labelsQtyInput, 10);
+                if (isNaN(parsedLabelsQty) || parsedLabelsQty < 0) {
+                    showToast("Inserisci un numero valido di etichette applicate (0 o superiore).", 'error');
+                    return;
+                }
+
+                if (parsedLabelsQty > 0) {
+                    if (!selectedLabelLotKey) {
+                        showToast("Seleziona il formato/fornitore etichetta da scaricare oppure indica 0 (o spunta 'Non scaricare dal magazzino interno').", 'error');
+                        return;
+                    }
+                    const chosenLabel = availableInternalLabelLots.find(l => l.key === selectedLabelLotKey);
+                    if (!chosenLabel) {
+                        showToast("Etichetta selezionata non trovata in magazzino.", 'error');
+                        return;
+                    }
+                    const beerUpper = header.NOME_BIRRA.toUpperCase().trim();
+                    const queuedLabelQty = packagingData
+                        .filter(p => p.isNew)
+                        .reduce((sum, p) => {
+                            const matching = (p.materials || []).filter(
+                                m => m.TIPOLOGIA === 'ETICHETTE' && m.NOME.toUpperCase() === beerUpper && m.marca === chosenLabel.marca && m.fornitore === chosenLabel.fornitore && m.lotto === chosenLabel.lotto
+                            );
+                            return sum + matching.reduce((s, m) => s + m.QTA, 0);
+                        }, 0);
+                    const remainingLabelStock = chosenLabel.giacenza - queuedLabelQty;
+                    if (remainingLabelStock < parsedLabelsQty) {
+                        showToast(
+                            `Etichette insufficienti (${chosenLabel.marca} - ${chosenLabel.fornitore}): disponibili ${Math.max(0, Math.round(remainingLabelStock))} pz. Inserisci la quantità realmente usata; le bottiglie restanti saranno segnate come "BIRRA SENZA ETICHETTA".`,
+                            'error'
+                        );
+                        return;
+                    }
+                    labelFormatUsed = chosenLabel.marca;
+                    fabbisogni.push({
+                        NOME: beerUpper,
+                        TIPOLOGIA: 'ETICHETTE',
+                        QTA: parsedLabelsQty,
+                        lotto: chosenLabel.lotto,
+                        marca: chosenLabel.marca,
+                        fornitore: chosenLabel.fornitore,
+                    });
+                } else {
+                    labelFormatUsed = preferredLabelFmt || undefined;
+                }
+
+                labelsQtyUsed = parsedLabelsQty;
+                const autoUnlabeled = Math.max(0, qta - parsedLabelsQty);
+                if (unlabeledQtyInput.trim() === '') {
+                    unlabeledQty = autoUnlabeled;
+                } else {
+                    const parsedManualUnlabeled = parseInt(unlabeledQtyInput, 10);
+                    if (isNaN(parsedManualUnlabeled) || parsedManualUnlabeled < 0 || parsedManualUnlabeled > qta) {
+                        showToast(`Il numero di bottiglie senza etichetta deve essere compreso tra 0 e ${qta}.`, 'error');
+                        return;
+                    }
+                    unlabeledQty = parsedManualUnlabeled;
+                }
+                labelingCompleted = unlabeledQty === 0;
+            }
+        }
+
         for (const item of fabbisogni) {
+            if (item.TIPOLOGIA === 'ETICHETTE') continue;
             const availableLots = ingredientLotsStock[item.NOME.toUpperCase()] || [];
             const selectedLotInfo = availableLots.find(l => l.lotto === item.lotto && l.marca === item.marca && l.fornitore === item.fornitore);
             const alreadyQueuedQty = packagingData
                 .filter(p => p.isNew)
                 .reduce((sum, p) => {
                     const matching = (p.materials || []).filter(
-                        m => m.NOME.toUpperCase() === item.NOME.toUpperCase() && m.lotto === item.lotto && m.marca === item.marca && m.fornitore === item.fornitore
+                        m => m.TIPOLOGIA !== 'ETICHETTE' && m.NOME.toUpperCase() === item.NOME.toUpperCase() && m.lotto === item.lotto && m.marca === item.marca && m.fornitore === item.fornitore
                     );
                     return sum + matching.reduce((s, m) => s + m.QTA, 0);
                 }, 0);
@@ -1201,21 +1325,32 @@ const BrewPage: React.FC<BrewPageProps> = ({
             initialLocation: pkgInitialLocation,
             giorniRifermentazione: sostaGiorni,
             dataProntaTrasferimento: pkgInitialLocation === 'CELLA_BIRRIFICIO' ? calculatedReadyForTransferDate : undefined,
+            labelsSkippedExternal: shouldHandleInternalLabels ? skipInternalLabels : undefined,
+            labelFormatUsed,
+            labelsQtyUsed,
+            unlabeledQty: shouldHandleInternalLabels && !skipInternalLabels ? unlabeledQty : undefined,
+            labelingCompleted: shouldHandleInternalLabels ? labelingCompleted : undefined,
             isNew: true,
             materials: fabbisogni,
         };
         
         setPackagingData(prev => [...prev, newPkg]);
         showToast(
-            pkgInitialLocation === 'CELLA_BIRRIFICIO'
-                ? `Confezionamento aggiunto in Cella Birrificio (pronto per DDT dal ${calculatedReadyForTransferDate || formattedDate}).`
-                : "Confezionamento aggiunto direttamente in Magazzino Centrale Vendita.",
-            'info'
+            shouldHandleInternalLabels && !skipInternalLabels && unlabeledQty > 0
+                ? `Confezionamento aggiunto! ${unlabeledQty} bottiglie evidenziate come "BIRRA SENZA ETICHETTA" (da rilavorare).`
+                : pkgInitialLocation === 'CELLA_BIRRIFICIO'
+                    ? `Confezionamento aggiunto in Cella Birrificio (pronto per DDT dal ${calculatedReadyForTransferDate || formattedDate}).`
+                    : "Confezionamento aggiunto direttamente in Magazzino Centrale Vendita.",
+            shouldHandleInternalLabels && !skipInternalLabels && unlabeledQty > 0 ? 'info' : 'info'
         );
         
         setPkgInput({data: new Date().toISOString().slice(0, 10), formato: '', qta: '', dataScadenza: ''});
         setPkgMaterialSelections({});
         setSelectedCapName('');
+        setSkipInternalLabels(false);
+        setSelectedLabelLotKey('');
+        setLabelsQtyInput('');
+        setUnlabeledQtyInput('');
     };
 
     const handleUndoLastPackaging = async () => {
@@ -2068,6 +2203,129 @@ const BrewPage: React.FC<BrewPageProps> = ({
                                     }
                                 })}
                                 {pkgInput.formato.includes("BOTT") && <Checkbox label="Includi Scatole" checked={useCartons} onChange={v => setUseCartons(v.target.checked)} disabled={isLottoClosed} />}
+                                {isInternalBatch && isBottlePkgFormat && (() => {
+                                    const targetBottles = parseInt(pkgInput.qta, 10) || 0;
+                                    const parsedLabelsQty = labelsQtyInput.trim() === '' ? 0 : (parseInt(labelsQtyInput, 10) || 0);
+                                    const autoUnlabeled = !skipInternalLabels && targetBottles > 0 ? Math.max(0, targetBottles - parsedLabelsQty) : 0;
+                                    const manualUnlabeledParsed = unlabeledQtyInput.trim() === '' ? null : (parseInt(unlabeledQtyInput, 10) || 0);
+                                    const previewUnlabeled = !skipInternalLabels && targetBottles > 0
+                                        ? Math.max(0, Math.min(targetBottles, manualUnlabeledParsed !== null ? manualUnlabeledParsed : autoUnlabeled))
+                                        : 0;
+                                    const appliedGoodLabels = Math.max(0, targetBottles - previewUnlabeled);
+                                    const previewWaste = !skipInternalLabels && targetBottles > 0
+                                        ? Math.max(0, parsedLabelsQty - appliedGoodLabels)
+                                        : 0;
+                                    const chosenLot = availableInternalLabelLots.find(l => l.key === selectedLabelLotKey);
+                                    return (
+                                        <div className="p-3 bg-slate-800/70 border border-amber-500/40 rounded-md space-y-3">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                                <div>
+                                                    <div className="text-sm font-bold text-amber-300">
+                                                        Etichette Birrificio Centrale — {header.NOME_BIRRA || 'Seleziona birra'}
+                                                    </div>
+                                                    <div className="text-[11px] text-slate-400">
+                                                        Riferimento bottiglie confezionate: <strong className="text-white">{targetBottles > 0 ? `${targetBottles} pz` : '-'}</strong>
+                                                        {preferredLabelFmt ? ` · Formato atteso: ${preferredLabelFmt}` : ''}
+                                                    </div>
+                                                </div>
+                                                <Checkbox
+                                                    label="Non scaricare dal magazzino interno (marchio terzo / esterna)"
+                                                    checked={skipInternalLabels}
+                                                    onChange={e => setSkipInternalLabels(e.target.checked)}
+                                                    disabled={isLottoClosed}
+                                                />
+                                            </div>
+
+                                            {!skipInternalLabels && (
+                                                <>
+                                                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                                                        <div className="sm:col-span-5">
+                                                            <Field label="Formato / Fornitore / Lotto Etichetta">
+                                                                <select
+                                                                    value={selectedLabelLotKey}
+                                                                    onChange={e => setSelectedLabelLotKey(e.target.value)}
+                                                                    className="w-full bg-brew-dark-secondary p-2 rounded-md border border-slate-600 text-sm"
+                                                                    disabled={isLottoClosed || availableInternalLabelLots.length === 0}
+                                                                >
+                                                                    <option value="">
+                                                                        {availableInternalLabelLots.length === 0
+                                                                            ? 'Nessuna etichetta caricata in magazzino per questa birra'
+                                                                            : 'Seleziona etichetta...'}
+                                                                    </option>
+                                                                    {availableInternalLabelLots.map(l => (
+                                                                        <option key={l.key} value={l.key}>
+                                                                            {`${l.marca || 'FORMATO N/D'} - ${l.fornitore || 'FORN. N/D'}${l.lotto !== 'NESSUN_LOTTO' ? ` - Lotto ${l.lotto}` : ''} (Giac: ${Math.round(l.giacenza)} pz)`}
+                                                                        </option>
+                                                                    ))}
+                                                                </select>
+                                                            </Field>
+                                                        </div>
+                                                        <div className="sm:col-span-4">
+                                                            <Field label="Etichette scaricate (pz, incl. scarto)">
+                                                                <div className="flex gap-1.5">
+                                                                    <input
+                                                                        type="number"
+                                                                        min={0}
+                                                                        value={labelsQtyInput}
+                                                                        onChange={e => setLabelsQtyInput(e.target.value)}
+                                                                        placeholder={targetBottles > 0 ? String(targetBottles) : '0'}
+                                                                        className="w-full bg-brew-dark-secondary p-2 rounded-md border border-slate-600 text-sm font-mono text-right"
+                                                                        disabled={isLottoClosed}
+                                                                    />
+                                                                    {targetBottles > 0 && (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => {
+                                                                                const suggested = chosenLot ? Math.min(targetBottles, Math.round(chosenLot.giacenza)) : targetBottles;
+                                                                                setLabelsQtyInput(String(suggested));
+                                                                            }}
+                                                                            disabled={isLottoClosed}
+                                                                            className="px-2 py-1 text-[11px] bg-amber-600 hover:bg-amber-500 text-white font-bold rounded whitespace-nowrap"
+                                                                            title="Copia la quantità delle bottiglie (limitata alla giacenza disponibile)"
+                                                                        >
+                                                                            {chosenLot && chosenLot.giacenza < targetBottles ? `Max ${Math.round(chosenLot.giacenza)}` : `Usa ${targetBottles}`}
+                                                                        </button>
+                                                                    )}
+                                                                </div>
+                                                            </Field>
+                                                        </div>
+                                                        <div className="sm:col-span-3">
+                                                            <Field label="Bottiglie senza etichetta (auto/mod.)">
+                                                                <input
+                                                                    type="number"
+                                                                    min={0}
+                                                                    max={targetBottles > 0 ? targetBottles : undefined}
+                                                                    value={unlabeledQtyInput}
+                                                                    onChange={e => setUnlabeledQtyInput(e.target.value)}
+                                                                    placeholder={String(autoUnlabeled)}
+                                                                    className="w-full bg-brew-dark-secondary p-2 rounded-md border border-amber-500/50 text-sm font-mono text-right"
+                                                                    disabled={isLottoClosed}
+                                                                    title="Lascia vuoto per calcolo automatico (bottiglie - etichette). Modifica se hai avuto contemporaneamente scarto e bottiglie non etichettate."
+                                                                />
+                                                            </Field>
+                                                        </div>
+                                                    </div>
+
+                                                    {(previewUnlabeled > 0 || previewWaste > 0) && (
+                                                        <div className="flex flex-wrap gap-2 text-xs">
+                                                            {previewUnlabeled > 0 && (
+                                                                <div className="flex-1 min-w-[220px] p-2 rounded bg-amber-500/20 border border-amber-500/60 text-amber-200 font-semibold">
+                                                                    ⚠️ <strong>{previewUnlabeled} bottiglie</strong> verranno evidenziate come{' '}
+                                                                    <strong className="text-white uppercase">Birra senza etichetta</strong> (da rilavorare).
+                                                                </div>
+                                                            )}
+                                                            {previewWaste > 0 && (
+                                                                <div className="p-2 rounded bg-slate-700/70 border border-slate-500 text-slate-200">
+                                                                    Scarto etichette stimato: <strong>+{previewWaste} pz</strong>
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    )}
+                                                </>
+                                            )}
+                                        </div>
+                                    );
+                                })()}
                                 {isSelectedFormatSteelKeg && (
                                     <div className="p-2.5 bg-brew-dark-secondary/80 border border-slate-600 rounded-md">
                                         <Checkbox
@@ -2117,6 +2375,27 @@ const BrewPage: React.FC<BrewPageProps> = ({
                                                             ? `Cella Birrificio${p.dataProntaTrasferimento ? ` · Pronta ${p.dataProntaTrasferimento}` : ''}`
                                                             : 'Magazzino Centrale'}
                                                     </div>
+                                                    {(p.unlabeledQty || 0) > 0 && !p.labelingCompleted && (
+                                                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                                                            <span className="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/70 text-amber-300 text-[11px] font-bold uppercase">
+                                                                ⚠️ Birra senza etichetta ({Math.round(p.unlabeledQty || 0)} pz da rilavorare)
+                                                            </span>
+                                                            {!p.isNew ? (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setCompleteLabelingTarget(p)}
+                                                                    className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold"
+                                                                >
+                                                                    Segna Eseguito
+                                                                </button>
+                                                            ) : (
+                                                                <span className="text-[10px] text-slate-400 italic">salva per completare dopo</span>
+                                                            )}
+                                                        </div>
+                                                    )}
+                                                    {p.labelsSkippedExternal && (
+                                                        <div className="text-[10px] text-slate-400 mt-0.5">Etichetta esterna / marchio terzo</div>
+                                                    )}
                                                 </td>
                                                 <td className="p-2">
                                                     {isEditingThisTmc ? (
@@ -2267,6 +2546,20 @@ const BrewPage: React.FC<BrewPageProps> = ({
                         </div>
                     </div>
                 </Modal>
+            )}
+
+            {completeLabelingTarget && (
+                <CompleteLabelingModal
+                    isOpen={true}
+                    selectedYear={selectedYear}
+                    lotto={completeLabelingTarget.LOTTO_PROD || header.LOTTO}
+                    nomeBirra={header.NOME_BIRRA}
+                    formato={completeLabelingTarget.FORMATO}
+                    unlabeledQty={completeLabelingTarget.unlabeledQty || 0}
+                    idOperazione={completeLabelingTarget.ID_OPERAZIONE}
+                    onClose={() => setCompleteLabelingTarget(null)}
+                    onCompleted={loadData}
+                />
             )}
         </div>
     );

@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { getBreweryData, upsertItemInSheet } from '../services/dataService';
-import type { CostCoefficients, Cliente, Quote } from '../types';
+import { getBreweryData, upsertItemInSheet, isInternalOwner } from '../services/dataService';
+import type { CostCoefficients, Cliente, Quote, PriceDBItem, BreweryData } from '../types';
 import { useTranslation } from '../i18n';
 import { ArrowUturnLeftIcon, PlusIcon, TrashIcon } from './icons';
-import { CONFIG_PACKAGING } from '../constants';
+import { CONFIG_PACKAGING, getLabelFormatFromPackagingFormat, formatUnitPrice } from '../constants';
 import { exportQuoteToExcel } from '../utils/excelExport';
 import { useToast } from '../hooks/useToast';
 
@@ -28,6 +28,7 @@ interface QuotePackaging {
     costoContenitore: string;
     costoScatola: string;
     costoTappo: string;
+    costoEtichetta?: string;
 }
 
 export const BrewQuoteView: React.FC<BrewQuoteViewProps> = ({ selectedYear, quoteId, onExit }) => {
@@ -35,6 +36,8 @@ export const BrewQuoteView: React.FC<BrewQuoteViewProps> = ({ selectedYear, quot
     const { showToast } = useToast();
     const [coeffs, setCoeffs] = useState<CostCoefficients>({});
     const [clienti, setClienti] = useState<Cliente[]>([]);
+    const [priceDb, setPriceDb] = useState<PriceDBItem[]>([]);
+    const [breweryDataSnapshot, setBreweryDataSnapshot] = useState<BreweryData | null>(null);
     const [isLoading, setIsLoading] = useState(true);
     const [currentQuoteId, setCurrentQuoteId] = useState<string | null>(null);
 
@@ -60,8 +63,10 @@ export const BrewQuoteView: React.FC<BrewQuoteViewProps> = ({ selectedYear, quot
             setIsLoading(true);
             const data = await getBreweryData(selectedYear);
             if (data) {
+                setBreweryDataSnapshot(data);
                 setCoeffs(data.COST_COEFFICIENTS || {});
                 setClienti(data.CLIENTI || []);
+                setPriceDb(data.PRICE_DATABASE || []);
 
                 if (quoteId) {
                     const existingQuote = (data.QUOTES || []).find(q => q.id === quoteId);
@@ -105,10 +110,29 @@ export const BrewQuoteView: React.FC<BrewQuoteViewProps> = ({ selectedYear, quot
     };
     
     // Packaging Handlers
-    const addPackaging = () => setPackaging(prev => [...prev, { id: Date.now(), nome: '', formato: '', qta: '', costoContenitore: '', costoScatola: '', costoTappo: '' }]);
+    const addPackaging = () => setPackaging(prev => [...prev, { id: Date.now(), nome: '', formato: '', qta: '', costoContenitore: '', costoScatola: '', costoTappo: '', costoEtichetta: '' }]);
     const removePackaging = (id: number) => setPackaging(prev => prev.filter(p => p.id !== id));
     const updatePackaging = (id: number, field: keyof QuotePackaging, value: string) => {
         setPackaging(prev => prev.map(p => p.id === id ? {...p, [field]: value} : p));
+    };
+
+    const isInternalQuoteClient = useMemo(() => isInternalOwner(breweryDataSnapshot, quoteData.cliente), [breweryDataSnapshot, quoteData.cliente]);
+
+    const getWarehouseLabelPriceForFormat = (packagingFormat: string): number => {
+        if (!isInternalQuoteClient || !quoteData.nomeBirra.trim()) return 0;
+        const beerUpper = quoteData.nomeBirra.toUpperCase().trim();
+        const labelFmt = getLabelFormatFromPackagingFormat(packagingFormat);
+        const exact = priceDb.find(p =>
+            (p.TIPOLOGIA || '').toUpperCase().trim() === 'ETICHETTE' &&
+            p.NOME.toUpperCase().trim() === beerUpper &&
+            (!labelFmt || (p.MARCA || '').toUpperCase().trim() === labelFmt)
+        );
+        if (exact) return exact.PREZZO;
+        const fallback = priceDb.find(p =>
+            (p.TIPOLOGIA || '').toUpperCase().trim() === 'ETICHETTE' &&
+            p.NOME.toUpperCase().trim() === beerUpper
+        );
+        return fallback ? fallback.PREZZO : 0;
     };
 
     const rawMaterialsCosts = useMemo(() => {
@@ -209,7 +233,13 @@ export const BrewQuoteView: React.FC<BrewQuoteViewProps> = ({ selectedYear, quot
                 const capPrice = parseFloat(pkg.costoTappo.replace(',', '.')) || 0;
                 
                 const cartonCostPerBottle = config.pezziPerCartone > 0 ? cartonPrice / config.pezziPerCartone : 0;
-                const labelCost = quoteData.useLabels ? (coeffs.costo_etichetta || 0) : 0;
+                const manualLabelStr = (pkg.costoEtichetta || '').trim();
+                const warehouseLabelPrice = getWarehouseLabelPriceForFormat(pkg.formato);
+                const labelCost = quoteData.useLabels
+                    ? (manualLabelStr !== ''
+                        ? (parseFloat(manualLabelStr.replace(',', '.')) || 0)
+                        : warehouseLabelPrice)
+                    : 0;
 
                 const finalPricePerBottle = beerCost + bottleCost + capPrice + cartonCostPerBottle + labelCost;
                 bottles.push({
@@ -223,7 +253,8 @@ export const BrewQuoteView: React.FC<BrewQuoteViewProps> = ({ selectedYear, quot
         });
 
         return { kegs, bottles };
-    }, [packaging, analysisSummary, coeffs, quoteData.useLabels]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [packaging, analysisSummary, quoteData.useLabels, quoteData.nomeBirra, quoteData.cliente, priceDb, breweryDataSnapshot]);
     
     const handleSaveQuote = async () => {
          if (!quoteData.cliente || !quoteData.nomeBirra || !quoteData.litriFinali) {
@@ -331,11 +362,36 @@ export const BrewQuoteView: React.FC<BrewQuoteViewProps> = ({ selectedYear, quot
                                         </select>
                                         <button onClick={() => removePackaging(pkg.id)} className="p-1 text-red-500 hover:text-red-400"><TrashIcon className="w-5 h-5"/></button>
                                     </div>
-                                    <div className="grid grid-cols-4 gap-2">
+                                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
                                         <input type="number" placeholder="Qta (Pezzi)" value={pkg.qta} onChange={e => updatePackaging(pkg.id, 'qta', e.target.value)} className="bg-brew-dark-secondary p-1.5 rounded-md text-sm w-full border border-slate-600"/>
                                         <input type="text" placeholder="Costo Contenitore (€)" value={pkg.costoContenitore} onChange={e => updatePackaging(pkg.id, 'costoContenitore', e.target.value)} className="bg-brew-dark-secondary p-1.5 rounded-md text-sm w-full border border-slate-600"/>
                                         <input type="text" placeholder="Costo Scatola (€)" value={pkg.costoScatola} onChange={e => updatePackaging(pkg.id, 'costoScatola', e.target.value)} className="bg-brew-dark-secondary p-1.5 rounded-md text-sm w-full border border-slate-600" disabled={pkg.formato.toUpperCase().includes('FUSTO') || pkg.formato.toUpperCase().includes('KEG')}/>
                                         <input type="text" placeholder="Costo Tappo (€)" value={pkg.costoTappo} onChange={e => updatePackaging(pkg.id, 'costoTappo', e.target.value)} className="bg-brew-dark-secondary p-1.5 rounded-md text-sm w-full border border-slate-600" disabled={pkg.formato.toUpperCase().includes('FUSTO') || pkg.formato.toUpperCase().includes('KEG')}/>
+                                        {(() => {
+                                            const isKeg = pkg.formato.toUpperCase().includes('FUSTO') || pkg.formato.toUpperCase().includes('KEG');
+                                            const suggestedLbl = getWarehouseLabelPriceForFormat(pkg.formato);
+                                            return (
+                                                <input
+                                                    type="text"
+                                                    placeholder={
+                                                        !quoteData.useLabels
+                                                            ? 'Etichetta esclusa'
+                                                            : suggestedLbl > 0
+                                                                ? `Auto €${formatUnitPrice(suggestedLbl, true)}`
+                                                                : '€/Etichetta'
+                                                    }
+                                                    value={pkg.costoEtichetta || ''}
+                                                    onChange={e => updatePackaging(pkg.id, 'costoEtichetta', e.target.value)}
+                                                    className="bg-brew-dark-secondary p-1.5 rounded-md text-sm w-full border border-slate-600 disabled:opacity-50"
+                                                    disabled={isKeg || !quoteData.useLabels}
+                                                    title={
+                                                        suggestedLbl > 0
+                                                            ? `Lascia vuoto per usare il prezzo reale in magazzino (€${formatUnitPrice(suggestedLbl, true)}) oppure sovrascrivi`
+                                                            : 'Inserisci il prezzo unitario per singola etichetta (es. 0.045)'
+                                                    }
+                                                />
+                                            );
+                                        })()}
                                     </div>
                                 </div>
                             ))}

@@ -4,6 +4,7 @@ import { Modal } from './Modal';
 import type { PriceDBItem } from '../types';
 import { useTranslation } from '../i18n';
 import { addMonthsAndFormat } from '../utils/dateUtils';
+import { formatUnitPrice } from '../constants';
 
 interface PriceSearchModalProps {
     isOpen: boolean;
@@ -42,7 +43,7 @@ export const PriceSearchModal: React.FC<PriceSearchModalProps> = ({ isOpen, onCl
                                         <td className="px-4 py-2 font-medium">{item.NOME}</td>
                                         <td className="px-4 py-2">{item.MARCA}</td>
                                         <td className="px-4 py-2">{item.FORNITORE}</td>
-                                        <td className="px-4 py-2 font-bold text-right text-brew-accent">€{item.PREZZO.toFixed(2)}</td>
+                                        <td className="px-4 py-2 font-bold text-right text-brew-accent">€{formatUnitPrice(item.PREZZO, item.TIPOLOGIA === 'ETICHETTE')}</td>
                                         <td className="px-4 py-2 text-center">{item.DATA_ULTIMO_CARICO}</td>
                                         <td className="px-4 py-2 text-center font-semibold">{addMonthsAndFormat(item.DATA_ULTIMO_CARICO, 6)}</td>
                                     </tr>

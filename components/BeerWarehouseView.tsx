@@ -23,6 +23,7 @@ import { useTranslation } from '../i18n';
 import { CubeIcon, DocumentTextIcon, TrashIcon } from './icons';
 import { InitialBeerStockModal } from './InitialBeerStockModal';
 import { Modal } from './Modal';
+import { CompleteLabelingModal } from './CompleteLabelingModal';
 import { useToast } from '../hooks/useToast';
 import {
     computeDualLocationBeerStock,
@@ -109,6 +110,7 @@ export const BeerWarehouseView: React.FC<BeerWarehouseViewProps> = ({ selectedYe
     const [inlineTransferDdtVal, setInlineTransferDdtVal] = useState('');
     const [inlineEditWasteId, setInlineEditWasteId] = useState<string | null>(null);
     const [inlineWasteDdtVal, setInlineWasteDdtVal] = useState('');
+    const [completeLabelingItem, setCompleteLabelingItem] = useState<{ item: BeerStockItem; unlabeledQty: number } | null>(null);
 
     const loadAll = useCallback(async () => {
         setIsLoading(true);
@@ -169,6 +171,18 @@ export const BeerWarehouseView: React.FC<BeerWarehouseViewProps> = ({ selectedYe
         overrides.forEach(o => m.set(o.key, o));
         return m;
     }, [overrides]);
+
+    const unlabeledQtyMap = useMemo(() => {
+        const m = new Map<string, number>();
+        (fullData?.CONFEZIONAMENTO || []).forEach(pkg => {
+            const qty = pkg.unlabeledQty || 0;
+            if (qty > 0 && !pkg.labelingCompleted) {
+                const key = `${(pkg.LOTTO_PROD || '').trim().toUpperCase()}|${(pkg.FORMATO || '').trim().toUpperCase()}`;
+                m.set(key, (m.get(key) || 0) + qty);
+            }
+        });
+        return m;
+    }, [fullData]);
 
     const getDaysToTmc = (dateStr: string): number | null => {
         const d = parseItDateSafe(dateStr);
@@ -820,6 +834,8 @@ export const BeerWarehouseView: React.FC<BeerWarehouseViewProps> = ({ selectedYe
                                                                     const isExpiredTmc = daysLeft !== null && daysLeft < 0;
                                                                     const isExpiringSoon = daysLeft !== null && daysLeft >= 0 && daysLeft <= 60;
                                                                     const pricing = getItemMarketPricing(item);
+                                                                    const unlabeledKey = `${(item.lotto || '').trim().toUpperCase()}|${(item.formato || '').trim().toUpperCase()}`;
+                                                                    const unlabeledCount = isInternalOwner(fullData, item.cliente) ? (unlabeledQtyMap.get(unlabeledKey) || 0) : 0;
 
                                                                     return (
                                                                         <tr
@@ -827,12 +843,21 @@ export const BeerWarehouseView: React.FC<BeerWarehouseViewProps> = ({ selectedYe
                                                                             className={`border-b border-slate-700/60 ${
                                                                                 ov?.status === 'CONTESTATO_BLOCCATO'
                                                                                     ? 'bg-rose-950/30'
-                                                                                    : isExpiredTmc
-                                                                                        ? 'bg-amber-950/30'
-                                                                                        : ''
+                                                                                    : unlabeledCount > 0
+                                                                                        ? 'bg-amber-950/25'
+                                                                                        : isExpiredTmc
+                                                                                            ? 'bg-amber-950/30'
+                                                                                            : ''
                                                                             }`}
                                                                         >
-                                                                            <td className="px-3 py-2 font-bold text-white">{item.lotto}</td>
+                                                                            <td className="px-3 py-2 font-bold text-white">
+                                                                                <div>{item.lotto}</div>
+                                                                                {unlabeledCount > 0 && (
+                                                                                    <span className="mt-1 inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/70 text-amber-300 text-[10px] font-bold uppercase">
+                                                                                        ⚠️ Birra senza etichetta ({Math.round(unlabeledCount)} pz)
+                                                                                    </span>
+                                                                                )}
+                                                                            </td>
                                                                             <td className="px-3 py-2">{item.formato}</td>
                                                                             <td className="px-3 py-2 text-right font-mono font-bold">{Math.round(item.quantita)}</td>
                                                                             <td className="px-3 py-2 text-right font-mono text-slate-300">
@@ -888,6 +913,16 @@ export const BeerWarehouseView: React.FC<BeerWarehouseViewProps> = ({ selectedYe
                                                                             </td>
                                                                             <td className="px-3 py-2 text-right">
                                                                                 <div className="flex flex-wrap justify-end gap-1.5">
+                                                                                    {unlabeledCount > 0 && (
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            onClick={() => setCompleteLabelingItem({ item, unlabeledQty: unlabeledCount })}
+                                                                                            className="px-2 py-1 text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white rounded"
+                                                                                            title="Segna come etichettato e rimuovi la segnalazione Birra senza etichetta"
+                                                                                        >
+                                                                                            Etichettato / Eseguito
+                                                                                        </button>
+                                                                                    )}
                                                                                     <button
                                                                                         type="button"
                                                                                         onClick={() => openStatusModal(item)}
@@ -969,9 +1004,11 @@ export const BeerWarehouseView: React.FC<BeerWarehouseViewProps> = ({ selectedYe
                                                 ? getDaysToTmc(item.dataProntaTrasferimento)
                                                 : 0;
                                             const isReady = readyDays === null || readyDays <= 0;
+                                            const cellarUnlabeledKey = `${(item.lotto || '').trim().toUpperCase()}|${(item.formato || '').trim().toUpperCase()}`;
+                                            const cellarUnlabeledCount = isInternalOwner(fullData, item.cliente) ? (unlabeledQtyMap.get(cellarUnlabeledKey) || 0) : 0;
 
                                             return (
-                                                <tr key={key} className="border-b border-slate-700/60">
+                                                <tr key={key} className={`border-b border-slate-700/60 ${cellarUnlabeledCount > 0 ? 'bg-amber-950/25' : ''}`}>
                                                     <td className="p-2 text-center">
                                                         <input
                                                             type="checkbox"
@@ -985,6 +1022,20 @@ export const BeerWarehouseView: React.FC<BeerWarehouseViewProps> = ({ selectedYe
                                                         <div className="text-xs text-slate-400">
                                                             Lotto <strong>{item.lotto}</strong> · {item.cliente}
                                                         </div>
+                                                        {cellarUnlabeledCount > 0 && (
+                                                            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                                                                <span className="inline-block px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/70 text-amber-300 text-[10px] font-bold uppercase">
+                                                                    ⚠️ Birra senza etichetta ({Math.round(cellarUnlabeledCount)} pz)
+                                                                </span>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setCompleteLabelingItem({ item, unlabeledQty: cellarUnlabeledCount })}
+                                                                    className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold"
+                                                                >
+                                                                    Eseguito
+                                                                </button>
+                                                            </div>
+                                                        )}
                                                     </td>
                                                     <td className="p-2">{item.formato}</td>
                                                     <td className="p-2 text-xs">
@@ -1574,6 +1625,19 @@ export const BeerWarehouseView: React.FC<BeerWarehouseViewProps> = ({ selectedYe
                         </div>
                     </div>
                 </Modal>
+            )}
+
+            {completeLabelingItem && (
+                <CompleteLabelingModal
+                    isOpen={true}
+                    selectedYear={selectedYear}
+                    lotto={completeLabelingItem.item.lotto}
+                    nomeBirra={completeLabelingItem.item.nomeBirra}
+                    formato={completeLabelingItem.item.formato}
+                    unlabeledQty={completeLabelingItem.unlabeledQty}
+                    onClose={() => setCompleteLabelingItem(null)}
+                    onCompleted={loadAll}
+                />
             )}
         </div>
     );

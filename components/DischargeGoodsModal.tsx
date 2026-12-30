@@ -42,28 +42,30 @@ export const DischargeGoodsModal: React.FC<DischargeGoodsModalProps> = ({ select
      const ingredientLotsStock = useMemo(() => {
         const stock: Record<string, { key: string; lotto: string; giacenza: number; marca: string; fornitore: string }[]> = {};
         const lotStockMap: Record<string, number> = {};
-        const lotDetailsMap: Record<string, { nome: string; marca: string; fornitore: string; lotto: string }> = {};
+        const lotDetailsMap: Record<string, { tip: string; nome: string; marca: string; fornitore: string; lotto: string }> = {};
 
         allMovements.forEach(m => {
             if (m.NOME) {
+                const tipNorm = (m.TIPOLOGIA || '').toUpperCase().trim();
                 const nomeNorm = m.NOME.toUpperCase().trim();
                 const marcaNorm = (m.MARCA || '').toUpperCase().trim();
                 const fornNorm = (m.FORNITORE || '').toUpperCase().trim();
                 const lottoNorm = (m.LOTTO_FORNITORE || '').toUpperCase().trim() || 'SENZA_LOTTO';
-                const key = `${nomeNorm}|${marcaNorm}|${fornNorm}|${lottoNorm}`;
+                const key = `${tipNorm}|${nomeNorm}|${marcaNorm}|${fornNorm}|${lottoNorm}`;
                 lotStockMap[key] = (lotStockMap[key] || 0) + m.KG_LITRI_PZ;
                 if (m.KG_LITRI_PZ > 0 && !lotDetailsMap[key]) {
-                    lotDetailsMap[key] = { nome: nomeNorm, marca: marcaNorm, fornitore: fornNorm, lotto: lottoNorm };
+                    lotDetailsMap[key] = { tip: tipNorm, nome: nomeNorm, marca: marcaNorm, fornitore: fornNorm, lotto: lottoNorm };
                 }
             }
         });
         
         Object.entries(lotStockMap).forEach(([key, giacenza]) => {
             if (giacenza >= 0.01) {
-                const [nome, marca, fornitore, lotto] = key.split('|');
-                const details = lotDetailsMap[key] || { nome, marca, fornitore, lotto };
-                if (!stock[nome]) stock[nome] = [];
-                stock[nome].push({ key, lotto: details.lotto, giacenza, marca: details.marca, fornitore: details.fornitore });
+                const [tip, nome, marca, fornitore, lotto] = key.split('|');
+                const details = lotDetailsMap[key] || { tip, nome, marca, fornitore, lotto };
+                const bucketKey = `${details.tip}|${details.nome}`;
+                if (!stock[bucketKey]) stock[bucketKey] = [];
+                stock[bucketKey].push({ key, lotto: details.lotto, giacenza, marca: details.marca, fornitore: details.fornitore });
             }
         });
         return stock;
@@ -77,8 +79,8 @@ export const DischargeGoodsModal: React.FC<DischargeGoodsModalProps> = ({ select
             return;
         }
 
-        const upperNome = nome.toUpperCase();
-        const availableLots = ingredientLotsStock[upperNome] || [];
+        const bucketKey = `${tipologia.toUpperCase().trim()}|${nome.toUpperCase().trim()}`;
+        const availableLots = ingredientLotsStock[bucketKey] || [];
         const selectedLot = availableLots.find(l => l.key === lottoFornitore);
 
         if (!selectedLot) {
@@ -98,7 +100,7 @@ export const DischargeGoodsModal: React.FC<DischargeGoodsModalProps> = ({ select
             NOME: nome,
             MARCA: selectedLot.marca,
             FORNITORE: selectedLot.fornitore,
-            KG_LITRI_PZ: -parseFloat(quantity.toFixed(2)),
+            KG_LITRI_PZ: tipologia === 'ETICHETTE' ? -Math.round(quantity) : -parseFloat(quantity.toFixed(2)),
             N_FATTURA: `SCARICO_GENERICO_${Date.now()}`,
             LOTTO_FORNITORE: selectedLot.lotto === 'SENZA_LOTTO' ? '' : selectedLot.lotto,
             LOTTO_PRODUZIONE: causale || 'SCARICO GENERICO',
@@ -109,6 +111,9 @@ export const DischargeGoodsModal: React.FC<DischargeGoodsModalProps> = ({ select
         onClose();
     };
 
+    const isLabelType = tipologia === 'ETICHETTE';
+    const currentLots = tipologia && nome ? (ingredientLotsStock[`${tipologia.toUpperCase().trim()}|${nome.toUpperCase().trim()}`] || []) : [];
+
     return (
         <Modal title={`Scarico Merce Generico - ${selectedYear}`} isOpen={true} onClose={onClose}>
             <form onSubmit={handleSubmit} className="space-y-3">
@@ -118,24 +123,26 @@ export const DischargeGoodsModal: React.FC<DischargeGoodsModalProps> = ({ select
                         {TIPOLOGIE_PRODOTTI.map(t => <option key={t} value={t}>{t}</option>)}
                     </select>
                 </Field>
-                 <Field label="Nome Prodotto">
+                 <Field label={isLabelType ? "Nome Birra" : "Nome Prodotto"}>
                      <select value={nome} onChange={(e) => {setNome(e.target.value); setLottoFornitore('');}} className="w-full bg-brew-dark p-2 rounded-md border border-slate-600" required disabled={!tipologia}>
                         <option value="">Seleziona...</option>
                         {warehouseStock.filter(s => s.TIPOLOGIA === tipologia).map(s => <option key={s.NOME} value={s.NOME}>{s.NOME}</option>)}
                     </select>
                 </Field>
-                <Field label="Lotto Fornitore">
+                <Field label={isLabelType ? "Formato / Fornitore / Lotto" : "Lotto Fornitore"}>
                      <select value={lottoFornitore} onChange={(e) => setLottoFornitore(e.target.value)} className="w-full bg-brew-dark p-2 rounded-md border border-slate-600" required disabled={!nome}>
-                        <option value="">Seleziona Lotto...</option>
-                        {(ingredientLotsStock[nome.toUpperCase()] || []).map(l => (
+                        <option value="">Seleziona...</option>
+                        {currentLots.map(l => (
                             <option key={l.key} value={l.key}>
-                                {`${l.lotto === 'SENZA_LOTTO' ? 'SENZA LOTTO (RIPORTO)' : l.lotto}${l.marca ? ` - ${l.marca}` : ''} (Giac: ${l.giacenza.toFixed(2)})`}
+                                {isLabelType
+                                    ? `${l.marca || 'FORMATO N/D'} - ${l.fornitore || 'FORN. N/D'}${l.lotto !== 'SENZA_LOTTO' ? ` - Lotto ${l.lotto}` : ''} (Giac: ${Math.round(l.giacenza)} pz)`
+                                    : `${l.lotto === 'SENZA_LOTTO' ? 'SENZA LOTTO (RIPORTO)' : l.lotto}${l.marca ? ` - ${l.marca}` : ''} (Giac: ${l.giacenza.toFixed(2)})`}
                             </option>
                         ))}
                     </select>
                 </Field>
-                <Field label="Quantità da Scaricare"><Input value={qta} onChange={setQta} required type="text" pattern="[0-9.,]*" /></Field>
-                <Field label="Causale (opzionale)"><Input value={causale} onChange={setCausale} placeholder="Es. Rottura, Campionatura..." /></Field>
+                <Field label={isLabelType ? "Pezzi da Scaricare" : "Quantità da Scaricare"}><Input value={qta} onChange={setQta} required type="text" pattern="[0-9.,]*" /></Field>
+                <Field label="Causale (opzionale)"><Input value={causale} onChange={setCausale} placeholder="Es. Rottura, Scarto bobina, Campionatura..." /></Field>
 
                 <div className="pt-5 flex justify-end">
                     <button type="submit" className="bg-brew-red text-white font-bold py-2 px-6 rounded-md hover:bg-opacity-80 transition-all">

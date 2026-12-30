@@ -16,7 +16,7 @@ const formatNumberForInput = (num: number | undefined): string => {
     return String(num);
 };
 
-const initialInputState: Record<keyof CostCoefficients, string> = {
+const initialInputState: Partial<Record<keyof CostCoefficients, string>> = {
     prezzo_gpl_mc: '',
     prezzo_metano_mc: '',
     coefficiente_accise: '',
@@ -26,14 +26,13 @@ const initialInputState: Record<keyof CostCoefficients, string> = {
     costo_azoto: '',
     spese_gestione_litro: '',
     costo_lavaggio_fusto_acciaio: '',
-    costo_etichetta: '',
 };
 
 
 export const CoefficientsModal: React.FC<CoefficientsModalProps> = ({ selectedYear, onClose }) => {
     const { t } = useTranslation();
     const { showToast } = useToast();
-    const [inputValues, setInputValues] = useState<Record<keyof CostCoefficients, string>>(initialInputState);
+    const [inputValues, setInputValues] = useState<Partial<Record<keyof CostCoefficients, string>>>(initialInputState);
     const [isLoading, setIsLoading] = useState(true);
 
     useEffect(() => {
@@ -41,7 +40,7 @@ export const CoefficientsModal: React.FC<CoefficientsModalProps> = ({ selectedYe
             const data = (await getSheetData(selectedYear, 'COST_COEFFICIENTS')) as CostCoefficients || {};
             const initialInputs: any = {};
             
-            const keys: (keyof CostCoefficients)[] = ['prezzo_gpl_mc', 'prezzo_metano_mc', 'coefficiente_accise', 'spese_stoccaggio', 'costo_epal', 'costo_co2', 'costo_azoto', 'spese_gestione_litro', 'costo_lavaggio_fusto_acciaio', 'costo_etichetta'];
+            const keys: (keyof CostCoefficients)[] = ['prezzo_gpl_mc', 'prezzo_metano_mc', 'coefficiente_accise', 'spese_stoccaggio', 'costo_epal', 'costo_co2', 'costo_azoto', 'spese_gestione_litro', 'costo_lavaggio_fusto_acciaio'];
             
             keys.forEach(key => {
                 initialInputs[key] = formatNumberForInput(data[key]);
@@ -124,9 +123,6 @@ export const CoefficientsModal: React.FC<CoefficientsModalProps> = ({ selectedYe
                  <Field label={t('coefficients.steelKegWashing')} title={t('coefficients.steelKegWashingTooltip')}>
                     <Input value={inputValues.costo_lavaggio_fusto_acciaio || ''} onChange={v => handleInputChange('costo_lavaggio_fusto_acciaio', v)} />
                  </Field>
-                <Field label={t('coefficients.label')} title={t('coefficients.labelTooltip')}>
-                    <Input value={inputValues.costo_etichetta || ''} onChange={v => handleInputChange('costo_etichetta', v)} />
-                </Field>
 
                 <div className="pt-5 flex justify-end">
                     <button onClick={handleSave} className="bg-brew-green text-white font-bold py-2 px-6 rounded-md hover:bg-opacity-80 transition-all">

@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { getBreweryData, upsertItemInSheet } from '../services/dataService';
-import type { BrewHeader, Movement, PriceDBItem, CostCoefficients, PackagingData, BeerPriceList } from '../types';
+import { getBreweryData, upsertItemInSheet, isInternalOwner } from '../services/dataService';
+import type { BrewHeader, Movement, PriceDBItem, CostCoefficients, PackagingData, BeerPriceList, BreweryData } from '../types';
 import { useTranslation } from '../i18n';
 import { ArrowUturnLeftIcon } from './icons';
-import { CONFIG_PACKAGING } from '../constants';
+import { CONFIG_PACKAGING, formatUnitPrice, getLabelFormatFromPackagingFormat } from '../constants';
 import { exportCostAnalysisToExcel } from '../utils/excelExport';
 import { useToast } from '../hooks/useToast';
 import { Modal } from './Modal';
@@ -31,8 +31,10 @@ export const CostAnalysisView: React.FC<CostAnalysisViewProps> = ({ selectedYear
 
     const [gasType, setGasType] = useState<'gpl' | 'metano'>('metano');
     const [useStorage, setUseStorage] = useState(false);
+    const [breweryDataSnapshot, setBreweryDataSnapshot] = useState<BreweryData | null>(null);
     const [epalCount, setEpalCount] = useState(0);
-    const [useLabels, setUseLabels] = useState(false);
+    const [useLabelsForBeerfirm, setUseLabelsForBeerfirm] = useState(false);
+    const [beerfirmLabelPrice, setBeerfirmLabelPrice] = useState('');
     const [lotSellingPricesInput, setLotSellingPricesInput] = useState<Record<string, string>>({});
     const [isConfirmCloseModalOpen, setConfirmCloseModalOpen] = useState(false);
 
@@ -41,6 +43,7 @@ export const CostAnalysisView: React.FC<CostAnalysisViewProps> = ({ selectedYear
             setIsLoading(true);
             const data = await getBreweryData(selectedYear);
             if (data) {
+                setBreweryDataSnapshot(data);
                 const sortedCotte = (data.COTTE_HEAD || []).sort((a, b) => {
                     try {
                        const dateA = new Date(a.DATA_PROD.split('/').reverse().join('-')).getTime();
@@ -73,7 +76,12 @@ export const CostAnalysisView: React.FC<CostAnalysisViewProps> = ({ selectedYear
             setGasType(selectedLotto.costAnalysisGasType || 'metano');
             setUseStorage(selectedLotto.costAnalysisUseStorage || false);
             setEpalCount(selectedLotto.costAnalysisEpalCount || 0);
-            setUseLabels(selectedLotto.costAnalysisUseLabels || false);
+            setUseLabelsForBeerfirm(Boolean(selectedLotto.costAnalysisUseLabels));
+            setBeerfirmLabelPrice(
+                selectedLotto.costAnalysisCustomLabelPrice && selectedLotto.costAnalysisCustomLabelPrice > 0
+                    ? String(selectedLotto.costAnalysisCustomLabelPrice)
+                    : ''
+            );
             const initPrices: Record<string, string> = {};
             const lottoFormats = Array.from(
                 new Set(packaging.filter(p => p.LOTTO_PROD === selectedLotto.LOTTO).map(p => p.FORMATO))
@@ -128,12 +136,16 @@ export const CostAnalysisView: React.FC<CostAnalysisViewProps> = ({ selectedYear
     const handleSaveAnalysisState = async () => {
         if (!selectedLotto) return;
         const normalizedPrices = buildNormalizedLotSellingPrices();
+        const parsedBeerfirmLblPrice = parseFloat(beerfirmLabelPrice.replace(',', '.'));
         const updatedLotto = {
             ...selectedLotto,
             costAnalysisGasType: gasType,
             costAnalysisUseStorage: useStorage,
             costAnalysisEpalCount: epalCount,
-            costAnalysisUseLabels: useLabels,
+            costAnalysisUseLabels: isInternalBatch ? undefined : useLabelsForBeerfirm,
+            costAnalysisCustomLabelPrice: !isInternalBatch && useLabelsForBeerfirm && !isNaN(parsedBeerfirmLblPrice) && parsedBeerfirmLblPrice > 0
+                ? parseFloat(parsedBeerfirmLblPrice.toFixed(4))
+                : undefined,
             lotSellingPrices: normalizedPrices,
         };
         await upsertItemInSheet(selectedYear, 'COTTE_HEAD', updatedLotto, 'LOTTO');
@@ -176,6 +188,11 @@ export const CostAnalysisView: React.FC<CostAnalysisViewProps> = ({ selectedYear
         showToast(`Analisi costi del lotto ${selectedLotto.LOTTO} riaperta e ricalcolata sui dati attuali del lotto.`, 'info');
     };
 
+    const isInternalBatch = useMemo(
+        () => isInternalOwner(breweryDataSnapshot, selectedLotto?.CLIENTE),
+        [breweryDataSnapshot, selectedLotto?.CLIENTE]
+    );
+
     const rawMaterialsCosts = useMemo(() => {
         if (!selectedLotto) return null;
         if (selectedLotto.isCostAnalysisClosed && selectedLotto.savedCostAnalysis?.rawMaterialsCosts) {
@@ -202,7 +219,10 @@ export const CostAnalysisView: React.FC<CostAnalysisViewProps> = ({ selectedYear
             const movMarca = (m.MARCA || '').toUpperCase();
             const movFornitore = (m.FORNITORE || '').toUpperCase();
 
-            const priceItem = currentPriceDb.find(p => p.NOME === movNome && p.MARCA === movMarca && p.FORNITORE === movFornitore);
+            const priceItem = currentPriceDb.find(p =>
+                (p.TIPOLOGIA || '').toUpperCase().trim() !== 'ETICHETTE' &&
+                p.NOME === movNome && p.MARCA === movMarca && p.FORNITORE === movFornitore
+            );
             const unitPrice = priceItem ? priceItem.PREZZO : 0;
             const totalCost = quantity * unitPrice;
 
@@ -366,20 +386,97 @@ export const CostAnalysisView: React.FC<CostAnalysisViewProps> = ({ selectedYear
                 cartonCostPerBottle = totalBottles > 0 ? (totalCartons * cartonCost) / totalBottles : 0;
             }
 
-            const labelCost = useLabels ? (currentCoeffs.costo_etichetta || 0) : 0;
+            let labelCost = 0;
+            let labelsCountUsed = 0;
+            let unlabeledTotal = 0;
+            let labelCostSource: 'REAL_DISCHARGE' | 'EXTERNAL_SKIPPED' | 'UNLABELED_NONE' | 'BEERFIRM_OFF' | 'BEERFIRM_CUSTOM' = 'UNLABELED_NONE';
+
+            if (!isInternalBatch) {
+                // Birra conto terzi / BeerFirm: di default NON si conteggia alcuna etichetta (fornita dal cliente).
+                // Solo se l'operatore flagga esplicitamente l'opzione viene applicato il prezzo unitario inserito.
+                if (useLabelsForBeerfirm) {
+                    const customPrice = parseFloat(beerfirmLabelPrice.replace(',', '.')) || 0;
+                    labelCost = customPrice > 0 ? customPrice : 0;
+                    labelsCountUsed = customPrice > 0 ? totalBottles : 0;
+                    labelCostSource = 'BEERFIRM_CUSTOM';
+                } else {
+                    labelCost = 0;
+                    labelCostSource = 'BEERFIRM_OFF';
+                }
+            } else {
+                const lotUpper = (selectedLotto.LOTTO || '').toUpperCase().trim();
+                const runOpIds = new Set(formatRuns.map(r => r.ID_OPERAZIONE).filter(Boolean));
+                const preferredLblFmt = getLabelFormatFromPackagingFormat(formato);
+                const labelDischarges = movements.filter(m =>
+                    (m.TIPOLOGIA || '').toUpperCase().trim() === 'ETICHETTE' &&
+                    m.KG_LITRI_PZ < 0 &&
+                    (m.LOTTO_PRODUZIONE || '').toUpperCase().trim() === lotUpper &&
+                    runOpIds.has(m.N_FATTURA)
+                );
+
+                let totalLabelSpend = 0;
+                labelDischarges.forEach(lm => {
+                    const qtyUsed = Math.abs(lm.KG_LITRI_PZ);
+                    labelsCountUsed += qtyUsed;
+                    const lmNome = (lm.NOME || '').toUpperCase().trim();
+                    const lmMarca = (lm.MARCA || '').toUpperCase().trim();
+                    const lmForn = (lm.FORNITORE || '').toUpperCase().trim();
+
+                    const exactPrice = currentPriceDb.find(p =>
+                        (p.TIPOLOGIA || '').toUpperCase().trim() === 'ETICHETTE' &&
+                        p.NOME.toUpperCase().trim() === lmNome &&
+                        (p.MARCA || '').toUpperCase().trim() === lmMarca &&
+                        (p.FORNITORE || '').toUpperCase().trim() === lmForn
+                    );
+                    const formatPrice = exactPrice || currentPriceDb.find(p =>
+                        (p.TIPOLOGIA || '').toUpperCase().trim() === 'ETICHETTE' &&
+                        p.NOME.toUpperCase().trim() === lmNome &&
+                        (p.MARCA || '').toUpperCase().trim() === lmMarca
+                    );
+                    const beerFallbackPrice = formatPrice || currentPriceDb.find(p =>
+                        (p.TIPOLOGIA || '').toUpperCase().trim() === 'ETICHETTE' &&
+                        p.NOME.toUpperCase().trim() === lmNome
+                    );
+                    totalLabelSpend += qtyUsed * (beerFallbackPrice?.PREZZO || 0);
+                });
+
+                const allRunsSkipped = formatRuns.length > 0 && formatRuns.every(r => r.labelsSkippedExternal);
+                unlabeledTotal = formatRuns.reduce((s, r) => s + (!r.labelingCompleted ? (r.unlabeledQty || 0) : 0), 0);
+                labelCost = totalBottles > 0 ? totalLabelSpend / totalBottles : 0;
+                labelCostSource = labelsCountUsed > 0
+                    ? 'REAL_DISCHARGE'
+                    : (allRunsSkipped ? 'EXTERNAL_SKIPPED' : 'UNLABELED_NONE');
+
+                // Se ci sono bottiglie marcate etichettate senza movimento collegato (es. scarico manuale), usa il prezzo reale a magazzino di quella birra/formato
+                const allLabeledNoMov = !allRunsSkipped && labelsCountUsed === 0 && unlabeledTotal === 0 && formatRuns.some(r => r.labelingCompleted);
+                if (allLabeledNoMov) {
+                    const beerUpper = (selectedLotto.NOME_BIRRA || '').toUpperCase().trim();
+                    const refLabel = currentPriceDb.find(p =>
+                        (p.TIPOLOGIA || '').toUpperCase().trim() === 'ETICHETTE' &&
+                        p.NOME.toUpperCase().trim() === beerUpper &&
+                        (!preferredLblFmt || (p.MARCA || '').toUpperCase().trim() === preferredLblFmt)
+                    );
+                    if (refLabel) {
+                        labelCost = refLabel.PREZZO;
+                        labelCostSource = 'REAL_DISCHARGE';
+                    }
+                }
+            }
+
             const finalPricePerBottle = beerCost + bottleCost + capPrice + cartonCostPerBottle + labelCost;
             const totalCostForFormat = finalPricePerBottle * totalBottles;
 
             return {
                 formato, totalBottles, totalCartons, beerCost, bottleCost, capPrice,
-                cartonCostPerBottle, labelCost, finalPricePerBottle, totalCostForFormat
+                cartonCostPerBottle, labelCost, labelsCountUsed, unlabeledTotal, labelCostSource,
+                finalPricePerBottle, totalCostForFormat
             };
         }).filter(Boolean);
 
 
         return { kegs, bottles };
 
-    }, [selectedLotto, analysisSummary, packaging, priceDb, coeffs, useLabels]);
+    }, [selectedLotto, analysisSummary, packaging, priceDb, coeffs, movements, isInternalBatch, useLabelsForBeerfirm, beerfirmLabelPrice]);
 
     const lotCommercialPricingRows = useMemo(() => {
         if (!selectedLotto) return [];
@@ -627,12 +724,43 @@ export const CostAnalysisView: React.FC<CostAnalysisViewProps> = ({ selectedYear
                 
                 {packagingAnalysis && packagingAnalysis.bottles.length > 0 && (
                     <div className="bg-brew-dark p-4 rounded-lg">
-                        <div className="flex justify-between items-center mb-3">
+                        <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
                              <h3 className="text-xl font-bold">{t('costAnalysis.bottleCostAnalysis')}</h3>
-                             <div className="flex items-center gap-2">
-                                <input type="checkbox" id="useLabels" checked={useLabels} onChange={e => setUseLabels(e.target.checked)} className="h-4 w-4 rounded bg-brew-dark-secondary disabled:opacity-50" disabled={isClosed}/> 
-                                <label htmlFor="useLabels" className="font-semibold text-sm">{t('costAnalysis.useLabels')}</label>
-                             </div>
+                             {isInternalBatch ? (
+                                 <span className="text-xs text-emerald-300">
+                                    Birrificio Centrale: costo etichette reale da scarichi magazzino (<code>ETICHETTE</code>)
+                                 </span>
+                             ) : (
+                                 <div className="flex flex-wrap items-center gap-3">
+                                     <label className="flex items-center gap-2 text-sm font-semibold text-sky-300 cursor-pointer">
+                                         <input
+                                             type="checkbox"
+                                             checked={useLabelsForBeerfirm}
+                                             onChange={e => setUseLabelsForBeerfirm(e.target.checked)}
+                                             disabled={isClosed}
+                                             className="h-4 w-4 rounded bg-brew-dark-secondary disabled:opacity-50"
+                                         />
+                                         Includi etichette nel calcolo (BeerFirm)
+                                     </label>
+                                     {useLabelsForBeerfirm && (
+                                         <div className="flex items-center gap-1.5">
+                                             <span className="text-xs text-slate-300">€/pz:</span>
+                                             <input
+                                                 type="text"
+                                                 value={beerfirmLabelPrice}
+                                                 onChange={e => {
+                                                     if (/^[0-9]*[.,]?[0-9]*$/.test(e.target.value)) {
+                                                         setBeerfirmLabelPrice(e.target.value);
+                                                     }
+                                                 }}
+                                                 placeholder="Es. 0.045"
+                                                 disabled={isClosed}
+                                                 className="w-24 bg-brew-dark-secondary p-1 rounded border border-slate-600 text-xs font-mono text-right disabled:opacity-50"
+                                             />
+                                         </div>
+                                     )}
+                                 </div>
+                             )}
                         </div>
                         <div className="overflow-x-auto">
                             <table className="w-full text-sm">
@@ -658,7 +786,22 @@ export const CostAnalysisView: React.FC<CostAnalysisViewProps> = ({ selectedYear
                                             <td className="p-2 text-right">€{item.bottleCost.toFixed(3)}</td>
                                             <td className="p-2 text-right">€{item.capPrice.toFixed(3)}</td>
                                             <td className="p-2 text-right">€{item.cartonCostPerBottle.toFixed(3)}</td>
-                                            <td className="p-2 text-right">€{item.labelCost.toFixed(3)}</td>
+                                            <td className="p-2 text-right">
+                                                <div className="font-mono">€{formatUnitPrice(item.labelCost || 0, true)}</div>
+                                                <div className="text-[10px] text-slate-400">
+                                                    {item.labelCostSource === 'BEERFIRM_OFF'
+                                                        ? 'Escluse (BeerFirm)'
+                                                        : item.labelCostSource === 'BEERFIRM_CUSTOM'
+                                                            ? 'Costo BeerFirm'
+                                                            : item.labelsCountUsed > 0
+                                                                ? `${Math.round(item.labelsCountUsed)} pz`
+                                                                : item.labelCostSource === 'EXTERNAL_SKIPPED'
+                                                                    ? 'Esterna / Terzi'
+                                                                    : item.unlabeledTotal > 0
+                                                                        ? `${Math.round(item.unlabeledTotal)} senza etich.`
+                                                                        : '0 pz'}
+                                                </div>
+                                            </td>
                                             <td className="p-2 text-right font-bold text-lg text-brew-accent">€{item.finalPricePerBottle.toFixed(3)}</td>
                                             <td className="p-2 text-right font-bold text-lg text-brew-green">€{item.totalCostForFormat.toFixed(2)}</td>
                                         </tr>
