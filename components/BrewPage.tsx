@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 // FIX: Add 'upsertItemInSheet' to imports to resolve a 'Cannot find name' error.
-import { getBreweryData, getSheetData, deleteMovementsByInvoiceAndSync, saveDataToSheet, saveCottaAndPackaging, upsertItemInSheet, updatePackagingTmcWithCascade, isInternalOwner, parseSteelKegFormat } from '../services/dataService';
+import { getBreweryData, getSheetData, deleteMovementsByInvoiceAndSync, saveDataToSheet, saveCottaAndPackaging, upsertItemInSheet, updatePackagingTmcWithCascade, isInternalOwner, getEffectiveBreweryProfile, parseSteelKegFormat } from '../services/dataService';
 import { togglePlannedBrewStatus, scaleRecipeIngredients } from '../services/calendarService';
 import type { BrewHeader, FermentationDataPoint, PackagingData, Movement, WarehouseItem, FermenterConfig, Cliente, Birra, RawWarehouseItem, PlannedBrew, BeerStorageLocation, BreweryData } from '../types';
 import { TrashIcon, PlusIcon, ArrowUturnLeftIcon, PencilIcon, CheckIcon, XMarkIcon } from './icons';
@@ -1011,18 +1011,20 @@ const BrewPage: React.FC<BrewPageProps> = ({
     const [unlabeledQtyInput, setUnlabeledQtyInput] = useState('');
     const [completeLabelingTarget, setCompleteLabelingTarget] = useState<LocalPackagingData | null>(null);
 
+    const breweryProfileSnapshot = useMemo(() => getEffectiveBreweryProfile(breweryDataSnapshot), [breweryDataSnapshot]);
     const isInternalBatch = useMemo(() => isInternalOwner(breweryDataSnapshot, header.CLIENTE), [breweryDataSnapshot, header.CLIENTE]);
     const isBottlePkgFormat = pkgInput.formato.includes("BOTT");
     const preferredLabelFmt = useMemo(() => getLabelFormatFromPackagingFormat(pkgInput.formato), [pkgInput.formato]);
 
     const availableInternalLabelLots = useMemo(() => {
         if (!isInternalBatch || !header.NOME_BIRRA) return [];
-        const targetBeer = header.NOME_BIRRA.toUpperCase().trim();
+        const targetBeer = header.NOME_BIRRA.trim().replace(/\s+/g, ' ').toUpperCase();
         const stockMap = new Map<string, { marca: string; fornitore: string; lotto: string; giacenza: number }>();
 
         allMovements.forEach(m => {
-            if ((m.TIPOLOGIA || '').toUpperCase().trim() !== 'ETICHETTE') return;
-            if ((m.NOME || '').toUpperCase().trim() !== targetBeer) return;
+            const tip = (m.TIPOLOGIA || '').toUpperCase().trim();
+            if (tip !== 'ETICHETTE' && tip !== 'ETICHETTA') return;
+            if ((m.NOME || '').trim().replace(/\s+/g, ' ').toUpperCase() !== targetBeer) return;
             const marca = (m.MARCA || '').toUpperCase().trim();
             const fornitore = (m.FORNITORE || '').toUpperCase().trim();
             const lotto = (m.LOTTO_FORNITORE || '').toUpperCase().trim() || 'NESSUN_LOTTO';
@@ -1235,12 +1237,17 @@ const BrewPage: React.FC<BrewPageProps> = ({
                         showToast("Etichetta selezionata non trovata in magazzino.", 'error');
                         return;
                     }
-                    const beerUpper = header.NOME_BIRRA.toUpperCase().trim();
+                    const beerUpper = header.NOME_BIRRA.trim().replace(/\s+/g, ' ').toUpperCase();
                     const queuedLabelQty = packagingData
                         .filter(p => p.isNew)
                         .reduce((sum, p) => {
                             const matching = (p.materials || []).filter(
-                                m => m.TIPOLOGIA === 'ETICHETTE' && m.NOME.toUpperCase() === beerUpper && m.marca === chosenLabel.marca && m.fornitore === chosenLabel.fornitore && m.lotto === chosenLabel.lotto
+                                m =>
+                                    (m.TIPOLOGIA === 'ETICHETTE' || m.TIPOLOGIA === 'ETICHETTA') &&
+                                    m.NOME.trim().replace(/\s+/g, ' ').toUpperCase() === beerUpper &&
+                                    m.marca === chosenLabel.marca &&
+                                    m.fornitore === chosenLabel.fornitore &&
+                                    m.lotto === chosenLabel.lotto
                             );
                             return sum + matching.reduce((s, m) => s + m.QTA, 0);
                         }, 0);
@@ -2259,6 +2266,11 @@ const BrewPage: React.FC<BrewPageProps> = ({
                                                                     ))}
                                                                 </select>
                                                             </Field>
+                                                            {availableInternalLabelLots.length === 0 && (
+                                                                <p className="text-[11px] text-amber-200/90 mt-1">
+                                                                    Carica prima le etichette in <strong>Magazzino → Carico Merci</strong> (tipologia <code>ETICHETTE</code>, birra <strong>{header.NOME_BIRRA || '—'}</strong>), oppure lascia <strong>0</strong> per segnare le bottiglie come &ldquo;Birra senza etichetta&rdquo;.
+                                                                </p>
+                                                            )}
                                                         </div>
                                                         <div className="sm:col-span-4">
                                                             <Field label="Etichette scaricate (pz, incl. scarto)">
@@ -2326,6 +2338,27 @@ const BrewPage: React.FC<BrewPageProps> = ({
                                         </div>
                                     );
                                 })()}
+                                {isBottlePkgFormat && !isInternalBatch && (
+                                    <div className="p-3 bg-slate-800/70 border border-sky-500/40 rounded-md text-xs text-slate-200 space-y-1">
+                                        <div className="font-bold text-sky-300">
+                                            Etichette interne non attive per questo lotto
+                                        </div>
+                                        {!header.CLIENTE ? (
+                                            <p>
+                                                Seleziona prima <strong>PROPRIETÀ / CLIENTE</strong> nella Testata per abilitare lo scarico etichette (birra interna vs conto terzi).
+                                            </p>
+                                        ) : (
+                                            <p>
+                                                Il lotto è associato a <strong className="text-white">{header.CLIENTE}</strong>, che risulta classificato come <strong>Conto Terzi / BeerFirm</strong> (marchio interno configurato:{' '}
+                                                <strong className="text-amber-300">{breweryProfileSnapshot.internalClientName}</strong>
+                                                {breweryProfileSnapshot.ragioneSociale && breweryProfileSnapshot.ragioneSociale.toUpperCase() !== breweryProfileSnapshot.internalClientName.toUpperCase()
+                                                    ? ` / ${breweryProfileSnapshot.ragioneSociale}`
+                                                    : ''}
+                                                ). Se è una birra interna del birrificio, allinea il campo <strong>Nome / Linea Birre Interne</strong> in <strong>Anagrafica → Dati Aziendali Birrificio Centrale</strong>.
+                                            </p>
+                                        )}
+                                    </div>
+                                )}
                                 {isSelectedFormatSteelKeg && (
                                     <div className="p-2.5 bg-brew-dark-secondary/80 border border-slate-600 rounded-md">
                                         <Checkbox

@@ -155,10 +155,14 @@ export const getEffectiveBreweryProfile = (data?: Partial<BreweryData> | null): 
     };
 };
 
+const normalizeOwnerKey = (val?: string | null): string =>
+    (val || '').trim().replace(/\s+/g, ' ').toUpperCase();
+
 export const getInternalClientName = (data?: Partial<BreweryData> | null): string => {
     const configured = getEffectiveBreweryProfile(data).internalClientName;
+    const configuredKey = normalizeOwnerKey(configured);
     const matchedClient = (data?.CLIENTI || []).find(
-        c => c.nome.trim().toUpperCase() === configured.toUpperCase()
+        c => normalizeOwnerKey(c.nome) === configuredKey
     );
     return matchedClient ? matchedClient.nome : configured;
 };
@@ -167,12 +171,12 @@ export const isInternalOwner = (
     data?: Partial<BreweryData> | null,
     ownerName?: string | null
 ): boolean => {
-    const normOwner = (ownerName || '').trim().toUpperCase();
+    const normOwner = normalizeOwnerKey(ownerName);
     if (!normOwner) return false;
     const profile = getEffectiveBreweryProfile(data);
-    const internalName = getInternalClientName(data).trim().toUpperCase();
-    const configuredInternal = profile.internalClientName.trim().toUpperCase();
-    const ragioneSoc = profile.ragioneSociale.trim().toUpperCase();
+    const internalName = normalizeOwnerKey(getInternalClientName(data));
+    const configuredInternal = normalizeOwnerKey(profile.internalClientName);
+    const ragioneSoc = normalizeOwnerKey(profile.ragioneSociale);
     return (
         normOwner === internalName ||
         normOwner === configuredInternal ||
@@ -1022,7 +1026,7 @@ export const updateClientWithCascade = async (year: string, updatedClient: Clien
             }
             return ov;
         });
-        if (data.BREWERY_PROFILE && data.BREWERY_PROFILE.internalClientName === oldName) {
+        if (data.BREWERY_PROFILE && normalizeOwnerKey(data.BREWERY_PROFILE.internalClientName) === normalizeOwnerKey(oldName)) {
             data.BREWERY_PROFILE = { ...data.BREWERY_PROFILE, internalClientName: newName };
         }
     }

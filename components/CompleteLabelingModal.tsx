@@ -61,12 +61,13 @@ export const CompleteLabelingModal: React.FC<CompleteLabelingModalProps> = ({
     }, [isOpen, selectedYear, unlabeledQty]);
 
     const availableLabelLots = useMemo<LabelLotOption[]>(() => {
-        const targetBeer = nomeBirra.toUpperCase().trim();
+        const targetBeer = nomeBirra.trim().replace(/\s+/g, ' ').toUpperCase();
         const stockMap = new Map<string, { marca: string; fornitore: string; lotto: string; giacenza: number }>();
 
         allMovements.forEach(m => {
-            if ((m.TIPOLOGIA || '').toUpperCase().trim() !== 'ETICHETTE') return;
-            if ((m.NOME || '').toUpperCase().trim() !== targetBeer) return;
+            const tip = (m.TIPOLOGIA || '').toUpperCase().trim();
+            if (tip !== 'ETICHETTE' && tip !== 'ETICHETTA') return;
+            if ((m.NOME || '').trim().replace(/\s+/g, ' ').toUpperCase() !== targetBeer) return;
             const marca = (m.MARCA || '').toUpperCase().trim();
             const fornitore = (m.FORNITORE || '').toUpperCase().trim();
             const lottoForn = (m.LOTTO_FORNITORE || '').toUpperCase().trim() || 'NESSUN_LOTTO';
