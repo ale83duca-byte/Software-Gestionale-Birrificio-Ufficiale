@@ -7,8 +7,8 @@
     "dev": "vite",
     "start": "vite",
     "lint": "tsc --noEmit && eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
-    "build": "tsc && vite build",
-    "build:offline": "tsc && vite build && rm -rf app_dist && cp -r dist app_dist",
+    "build": "tsc && vite build && node scripts/sync-app-dist.mjs",
+    "build:offline": "tsc && vite build && node scripts/sync-app-dist.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

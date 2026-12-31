@@ -71,35 +71,38 @@ function hasExactReferencedAssets(dirPath) {
   }
 }
 
-// Sincronizza dist/ con app_dist/ quando app_dist/ ha un build valido
-try {
-  if (hasUsableBuild(APP_DIST_DIR)) {
-    let shouldSync = false;
-    if (!hasExactReferencedAssets(DIST_DIR)) {
-      shouldSync = true;
-    } else {
-      const distHtml = fs.readFileSync(path.join(DIST_DIR, 'index.html'), 'utf8');
-      const appDistHtml = fs.readFileSync(path.join(APP_DIST_DIR, 'index.html'), 'utf8');
-      const distJs = findActualBundleInDir(DIST_DIR, '.js');
-      const appDistJs = findActualBundleInDir(APP_DIST_DIR, '.js');
-      if (
-        distHtml !== appDistHtml ||
-        path.basename(distJs || '') !== path.basename(appDistJs || '') ||
-        (distJs && appDistJs && fs.statSync(distJs).size !== fs.statSync(appDistJs).size)
-      ) {
-        shouldSync = true;
-      }
-    }
+function getBuildTimestamp(dirPath) {
+  const jsBundle = findActualBundleInDir(dirPath, '.js');
+  if (jsBundle && fs.existsSync(jsBundle)) {
+    try { return fs.statSync(jsBundle).mtimeMs; } catch (e) {}
+  }
+  const htmlPath = path.join(dirPath, 'index.html');
+  if (fs.existsSync(htmlPath)) {
+    try { return fs.statSync(htmlPath).mtimeMs; } catch (e) {}
+  }
+  return 0;
+}
 
-    if (shouldSync) {
-      if (fs.existsSync(DIST_DIR)) {
-        try { fs.rmSync(DIST_DIR, { recursive: true, force: true }); } catch (e) {}
-      }
-      fs.cpSync(APP_DIST_DIR, DIST_DIR, { recursive: true });
+// Sceglie sempre il build valido più recente tra dist/ e app_dist/ senza mai sovrascrivere un dist/ più nuovo
+try {
+  const distOk = hasUsableBuild(DIST_DIR) && hasExactReferencedAssets(DIST_DIR);
+  const appDistOk = hasUsableBuild(APP_DIST_DIR) && hasExactReferencedAssets(APP_DIST_DIR);
+
+  if (distOk && appDistOk) {
+    const distTime = getBuildTimestamp(DIST_DIR);
+    const appDistTime = getBuildTimestamp(APP_DIST_DIR);
+    if (appDistTime > distTime + 1000) {
+      DIST_DIR = APP_DIST_DIR;
     }
+  } else if (!distOk && appDistOk) {
+    DIST_DIR = APP_DIST_DIR;
+  } else if (!distOk && hasUsableBuild(APP_DIST_DIR)) {
+    DIST_DIR = APP_DIST_DIR;
   }
 } catch (e) {
-  DIST_DIR = APP_DIST_DIR;
+  if (hasUsableBuild(APP_DIST_DIR)) {
+    DIST_DIR = APP_DIST_DIR;
+  }
 }
 
 const MIME_TYPES = {
@@ -173,16 +176,19 @@ function cleanStaleBrowserServiceWorkerCache() {
   }
 }
 
-// 1. Verifica presenza applicazione compilata (dist o app_dist)
+// 1. Verifica presenza applicazione compilata (sceglie il build più recente tra dist e app_dist)
 function ensureBuild() {
   if (hasUsableBuild(DIST_DIR)) {
-    console.log(`[OK] Applicazione pronta in dist/ — Versione ${APP_VERSION} (avvio istantaneo)`);
+    const activeJs = findActualBundleInDir(DIST_DIR, '.js');
+    const dirLabel = path.basename(DIST_DIR);
+    console.log(`[OK] Applicazione pronta in ${dirLabel}/ — Bundle: ${activeJs ? path.basename(activeJs) : 'n/d'} (avvio istantaneo)`);
     return true;
   }
 
   if (hasUsableBuild(APP_DIST_DIR)) {
-    console.log(`[OK] Applicazione pronta in app_dist/ — Versione ${APP_VERSION} (avvio istantaneo)`);
     DIST_DIR = APP_DIST_DIR;
+    const activeJs = findActualBundleInDir(DIST_DIR, '.js');
+    console.log(`[OK] Applicazione pronta in app_dist/ — Bundle: ${activeJs ? path.basename(activeJs) : 'n/d'} (avvio istantaneo)`);
     return true;
   }
 
@@ -331,21 +337,26 @@ function startServer() {
 
       const safeRelPath = path.normalize(reqPath).replace(/^([/\\])+/, '').replace(/^(\.\.([/\\]|$))+/, '');
 
-      if (safeRelPath === 'service-worker.js' && fs.existsSync(path.join(ROOT_DIR, 'service-worker.js'))) {
-        const swContent = fs.readFileSync(path.join(ROOT_DIR, 'service-worker.js'));
-        res.writeHead(200, {
-          'Content-Type': 'application/javascript; charset=utf-8',
-          'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
-          'Pragma': 'no-cache',
-          'Expires': '0',
-        });
-        res.end(swContent);
-        return;
-      }
-
       const activeDir = hasUsableBuild(DIST_DIR)
         ? DIST_DIR
         : (hasUsableBuild(APP_DIST_DIR) ? APP_DIST_DIR : DIST_DIR);
+
+      if (safeRelPath === 'sw.js' || safeRelPath === 'service-worker.js') {
+        const swCandidate = fs.existsSync(path.join(activeDir, safeRelPath))
+          ? path.join(activeDir, safeRelPath)
+          : path.join(ROOT_DIR, safeRelPath);
+        if (fs.existsSync(swCandidate)) {
+          const swContent = fs.readFileSync(swCandidate);
+          res.writeHead(200, {
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+            'Pragma': 'no-cache',
+            'Expires': '0',
+          });
+          res.end(swContent);
+          return;
+        }
+      }
 
       if (safeRelPath === 'index.html' && !hasUsableBuild(activeDir)) {
         res.writeHead(200, {
