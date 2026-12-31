@@ -4,6 +4,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { spawn, execSync } = require('child_process');
 
 const APP_VERSION = '2.0.7-ERP';
@@ -14,6 +15,106 @@ let DIST_DIR = path.join(ROOT_DIR, 'dist');
 const DATA_PROFILE_DIR = path.join(ROOT_DIR, 'data', 'profile');
 const DATA_BACKUPS_DIR = path.join(ROOT_DIR, 'data', 'backups');
 
+const ROOT_SOURCE_FILES = [
+  'index.html',
+  'index.tsx',
+  'App.tsx',
+  'constants.ts',
+  'types.ts',
+  'index.css',
+  'package.json',
+  'vite.config.ts',
+  'tsconfig.json',
+  'tailwind.config.js',
+  'postcss.config.js',
+  'manifest.json',
+];
+const SOURCE_DIRS = ['components', 'services', 'utils', 'hooks', 'i18n', 'locales', 'public'];
+const TEXT_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.css', '.html', '.json', '.svg']);
+
+function collectSourceFiles(absDir, relBase, out) {
+  if (!fs.existsSync(absDir)) return;
+  let entries = [];
+  try {
+    entries = fs.readdirSync(absDir, { withFileTypes: true });
+  } catch (e) {
+    return;
+  }
+  for (const entry of entries) {
+    const relPath = relBase ? `${relBase}/${entry.name}` : entry.name;
+    if (relPath === 'public/assets/aistudio' || relPath.startsWith('public/assets/aistudio/')) {
+      continue;
+    }
+    const fullPath = path.join(absDir, entry.name);
+    if (entry.isDirectory()) {
+      collectSourceFiles(fullPath, relPath, out);
+    } else if (entry.isFile()) {
+      out.push(relPath);
+    }
+  }
+}
+
+function computeSourceHash(baseDir) {
+  const relFiles = [];
+  for (const f of ROOT_SOURCE_FILES) {
+    if (fs.existsSync(path.join(baseDir, f))) {
+      relFiles.push(f);
+    }
+  }
+  for (const d of SOURCE_DIRS) {
+    collectSourceFiles(path.join(baseDir, d), d, relFiles);
+  }
+  relFiles.sort();
+
+  const hash = crypto.createHash('sha256');
+  for (const rel of relFiles) {
+    const fullPath = path.join(baseDir, rel);
+    try {
+      hash.update(rel);
+      hash.update('\0');
+      const ext = path.extname(rel).toLowerCase();
+      if (TEXT_EXTS.has(ext)) {
+        const content = fs.readFileSync(fullPath, 'utf8').replace(/\r\n/g, '\n');
+        hash.update(content, 'utf8');
+      } else {
+        hash.update(fs.readFileSync(fullPath));
+      }
+      hash.update('\0');
+    } catch (e) {}
+  }
+  return hash.digest('hex');
+}
+
+const CURRENT_SOURCE_HASH = computeSourceHash(ROOT_DIR);
+
+function readStoredSourceHash(dirPath) {
+  const hashFile = path.join(dirPath, 'source-hash.txt');
+  if (!fs.existsSync(hashFile)) return null;
+  try {
+    return fs.readFileSync(hashFile, 'utf8').trim() || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Restituisce il nome file esatto del bundle (.js o .css) referenziato dentro index.html
+function getReferencedBundleInDir(dirPath, ext) {
+  const htmlPath = path.join(dirPath, 'index.html');
+  if (!fs.existsSync(htmlPath)) return null;
+  try {
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    const regex = /(?:src|href)=["'](?:\.\/|\/)?(assets\/[^"'?#]+)["']/g;
+    let m;
+    while ((m = regex.exec(html)) !== null) {
+      if (m[1].toLowerCase().endsWith(ext)) {
+        const full = path.join(dirPath, m[1]);
+        if (fs.existsSync(full)) return full;
+      }
+    }
+  } catch (e) {}
+  return findActualBundleInDir(dirPath, ext);
+}
+
 // Trova il file bundle principale (.js o .css) realmente presente in una cartella assets/
 function findActualBundleInDir(dirPath, ext) {
   const assetsDir = path.join(dirPath, 'assets');
@@ -21,10 +122,18 @@ function findActualBundleInDir(dirPath, ext) {
   try {
     const files = fs.readdirSync(assetsDir).filter(f => f.toLowerCase().endsWith(ext));
     if (files.length === 0) return null;
-    // Preferisci i bundle brewpanda-* ordinati dal più recente
-    const bpFiles = files.filter(f => f.startsWith('brewpanda-')).sort().reverse();
+    // Preferisci i bundle brewpanda-* ordinati dal più recente per mtime
+    const bpFiles = files
+      .filter(f => f.startsWith('brewpanda-'))
+      .map(f => {
+        const full = path.join(assetsDir, f);
+        let mtime = 0;
+        try { mtime = fs.statSync(full).mtimeMs; } catch (e) {}
+        return { full, mtime };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
     if (bpFiles.length > 0) {
-      return path.join(assetsDir, bpFiles[0]);
+      return bpFiles[0].full;
     }
     return path.join(assetsDir, files[0]);
   } catch (e) {
@@ -41,8 +150,8 @@ function hasUsableBuild(dirPath) {
     if (html.includes('cdn.tailwindcss.com') || html.includes('esm.sh')) {
       return false;
     }
-    const jsBundle = findActualBundleInDir(dirPath, '.js');
-    const cssBundle = findActualBundleInDir(dirPath, '.css');
+    const jsBundle = getReferencedBundleInDir(dirPath, '.js');
+    const cssBundle = getReferencedBundleInDir(dirPath, '.css');
     return Boolean(jsBundle && cssBundle);
   } catch (e) {
     return false;
@@ -71,38 +180,12 @@ function hasExactReferencedAssets(dirPath) {
   }
 }
 
-function getBuildTimestamp(dirPath) {
-  const jsBundle = findActualBundleInDir(dirPath, '.js');
-  if (jsBundle && fs.existsSync(jsBundle)) {
-    try { return fs.statSync(jsBundle).mtimeMs; } catch (e) {}
+function isBuildFresh(dirPath) {
+  if (!hasUsableBuild(dirPath) || !hasExactReferencedAssets(dirPath)) {
+    return false;
   }
-  const htmlPath = path.join(dirPath, 'index.html');
-  if (fs.existsSync(htmlPath)) {
-    try { return fs.statSync(htmlPath).mtimeMs; } catch (e) {}
-  }
-  return 0;
-}
-
-// Sceglie sempre il build valido più recente tra dist/ e app_dist/ senza mai sovrascrivere un dist/ più nuovo
-try {
-  const distOk = hasUsableBuild(DIST_DIR) && hasExactReferencedAssets(DIST_DIR);
-  const appDistOk = hasUsableBuild(APP_DIST_DIR) && hasExactReferencedAssets(APP_DIST_DIR);
-
-  if (distOk && appDistOk) {
-    const distTime = getBuildTimestamp(DIST_DIR);
-    const appDistTime = getBuildTimestamp(APP_DIST_DIR);
-    if (appDistTime > distTime + 1000) {
-      DIST_DIR = APP_DIST_DIR;
-    }
-  } else if (!distOk && appDistOk) {
-    DIST_DIR = APP_DIST_DIR;
-  } else if (!distOk && hasUsableBuild(APP_DIST_DIR)) {
-    DIST_DIR = APP_DIST_DIR;
-  }
-} catch (e) {
-  if (hasUsableBuild(APP_DIST_DIR)) {
-    DIST_DIR = APP_DIST_DIR;
-  }
+  const storedHash = readStoredSourceHash(dirPath);
+  return Boolean(storedHash && storedHash === CURRENT_SOURCE_HASH);
 }
 
 const MIME_TYPES = {
@@ -176,56 +259,144 @@ function cleanStaleBrowserServiceWorkerCache() {
   }
 }
 
-// 1. Verifica presenza applicazione compilata (sceglie il build più recente tra dist e app_dist)
-function ensureBuild() {
-  if (hasUsableBuild(DIST_DIR)) {
-    const activeJs = findActualBundleInDir(DIST_DIR, '.js');
-    const dirLabel = path.basename(DIST_DIR);
-    console.log(`[OK] Applicazione pronta in ${dirLabel}/ — Bundle: ${activeJs ? path.basename(activeJs) : 'n/d'} (avvio istantaneo)`);
-    return true;
+function getBuildEnv() {
+  const env = { ...process.env };
+  const portableNodeDir = path.join(ROOT_DIR, 'nodejs');
+  if (fs.existsSync(portableNodeDir)) {
+    const sep = process.platform === 'win32' ? ';' : ':';
+    const pathKey = Object.keys(env).find(k => k.toLowerCase() === 'path') || 'PATH';
+    env[pathKey] = `${portableNodeDir}${sep}${env[pathKey] || ''}`;
   }
+  return env;
+}
 
-  if (hasUsableBuild(APP_DIST_DIR)) {
-    DIST_DIR = APP_DIST_DIR;
-    const activeJs = findActualBundleInDir(DIST_DIR, '.js');
-    console.log(`[OK] Applicazione pronta in app_dist/ — Bundle: ${activeJs ? path.basename(activeJs) : 'n/d'} (avvio istantaneo)`);
-    return true;
+function getNpmCommand() {
+  if (process.platform === 'win32') {
+    const portableNpm = path.join(ROOT_DIR, 'nodejs', 'npm.cmd');
+    return fs.existsSync(portableNpm) ? `"${portableNpm}"` : 'npm.cmd';
   }
+  return 'npm';
+}
 
-  console.log('[AVVISO] Bundle precompilato non trovato in app_dist/assets, tentativo di compilazione locale...');
-
+function buildFromSource() {
   const isDriveRoot = /^[a-zA-Z]:[\\/]?$/.test(ROOT_DIR);
+  if (isDriveRoot || !fs.existsSync(path.join(ROOT_DIR, 'package.json'))) {
+    return false;
+  }
+
+  const env = getBuildEnv();
   const viteBin = path.join(ROOT_DIR, 'node_modules', 'vite', 'bin', 'vite.js');
-  if (fs.existsSync(viteBin)) {
+  const syncScript = path.join(ROOT_DIR, 'scripts', 'sync-app-dist.mjs');
+
+  // 1. Se node_modules/vite manca (tipico dopo download dello ZIP da AI Studio o GitHub), installa una volta
+  if (!fs.existsSync(viteBin)) {
+    console.log('[INFO] Prima esecuzione dopo il download/aggiornamento: installazione dipendenze in corso...');
+    console.log('       (Serve connessione Internet solo questa prima volta; poi funzionera\' 100% offline.)\n');
     try {
-      console.log('[INFO] Compilazione diretta con Vite integrato...');
-      execSync(`"${process.execPath}" "${viteBin}" build`, { cwd: ROOT_DIR, stdio: 'inherit' });
-      if (hasUsableBuild(DIST_DIR)) {
-        console.log('\n[OK] Compilazione completata con successo!\n');
-        return true;
-      }
+      const npmCmd = getNpmCommand();
+      execSync(`${npmCmd} install --no-audit --no-fund`, { cwd: ROOT_DIR, stdio: 'inherit', env });
     } catch (e) {
-      console.warn('[AVVISO] Compilazione diretta Vite non riuscita.');
+      console.warn('\n[AVVISO] Impossibile installare le dipendenze (verifica connessione Internet o installazione npm).');
+      return false;
     }
   }
 
-  if (!isDriveRoot) {
+  // 2. Compila dist/ dai sorgenti aggiornati
+  if (fs.existsSync(viteBin)) {
     try {
-      const npmCmd = process.platform === 'win32'
-        ? (fs.existsSync(path.join(ROOT_DIR, 'nodejs', 'npm.cmd')) ? `"${path.join(ROOT_DIR, 'nodejs', 'npm.cmd')}"` : 'npm')
-        : 'npm';
-      if (fs.existsSync(path.join(ROOT_DIR, 'node_modules'))) {
-        console.log('[INFO] Tento compilazione standard tramite npm...');
-        execSync(`${npmCmd} run build`, { cwd: ROOT_DIR, stdio: 'inherit' });
-        if (hasUsableBuild(DIST_DIR)) {
-          console.log('\n[OK] Compilazione completata con successo!\n');
-          return true;
-        }
-      }
-    } catch (err) {}
+      console.log('\n[INFO] Compilazione della versione aggiornata in corso...');
+      execSync(`"${process.execPath}" "${viteBin}" build`, { cwd: ROOT_DIR, stdio: 'inherit', env });
+    } catch (e) {
+      console.warn('\n[AVVISO] Compilazione diretta con Vite non riuscita.');
+      return false;
+    }
+  } else {
+    try {
+      const npmCmd = getNpmCommand();
+      console.log('\n[INFO] Compilazione tramite npm run build...');
+      execSync(`${npmCmd} run build`, { cwd: ROOT_DIR, stdio: 'inherit', env });
+    } catch (e) {
+      console.warn('\n[AVVISO] Compilazione tramite npm run build non riuscita.');
+      return false;
+    }
   }
 
-  console.warn('[ATTENZIONE] File bundle JS/CSS mancanti in app_dist/assets! Verra\' mostrata una pagina diagnostica.');
+  // 3. Sincronizza dist/ -> app_dist/ e scrive source-hash.txt (cosi' i prossimi avvii saranno istantanei e offline!)
+  if (fs.existsSync(syncScript)) {
+    try {
+      execSync(`"${process.execPath}" "${syncScript}"`, { cwd: ROOT_DIR, stdio: 'inherit', env });
+    } catch (e) {
+      console.warn('[AVVISO] Sincronizzazione app_dist/ non riuscita, uso dist/.');
+    }
+  }
+
+  try {
+    if (fs.existsSync(path.join(ROOT_DIR, 'dist'))) {
+      fs.writeFileSync(path.join(ROOT_DIR, 'dist', 'source-hash.txt'), `${CURRENT_SOURCE_HASH}\n`, 'utf8');
+    }
+    if (fs.existsSync(APP_DIST_DIR)) {
+      fs.writeFileSync(path.join(APP_DIST_DIR, 'source-hash.txt'), `${CURRENT_SOURCE_HASH}\n`, 'utf8');
+    }
+  } catch (e) {}
+
+  return hasUsableBuild(path.join(ROOT_DIR, 'dist')) || hasUsableBuild(APP_DIST_DIR);
+}
+
+// 1. Verifica che il build locale corrisponda ESATTAMENTE ai file sorgente attuali (via source-hash.txt)
+function ensureBuild() {
+  const defaultDistDir = path.join(ROOT_DIR, 'dist');
+
+  if (isBuildFresh(defaultDistDir)) {
+    DIST_DIR = defaultDistDir;
+    const activeJs = getReferencedBundleInDir(DIST_DIR, '.js');
+    console.log(`[OK] Applicazione aggiornata in dist/ — Bundle: ${activeJs ? path.basename(activeJs) : 'n/d'} (hash ${CURRENT_SOURCE_HASH.slice(0, 8)}, avvio istantaneo)`);
+    return true;
+  }
+
+  if (isBuildFresh(APP_DIST_DIR)) {
+    DIST_DIR = APP_DIST_DIR;
+    const activeJs = getReferencedBundleInDir(DIST_DIR, '.js');
+    console.log(`[OK] Applicazione aggiornata in app_dist/ — Bundle: ${activeJs ? path.basename(activeJs) : 'n/d'} (hash ${CURRENT_SOURCE_HASH.slice(0, 8)}, avvio istantaneo)`);
+    return true;
+  }
+
+  const hasAnyOldBuild = hasUsableBuild(defaultDistDir) || hasUsableBuild(APP_DIST_DIR);
+  if (hasAnyOldBuild) {
+    console.log('[INFO] Rilevati aggiornamenti nei file sorgente rispetto al build precedente!');
+    console.log('[INFO] Ricompilazione automatica in corso per mostrare tutte le ultime modifiche...');
+  } else {
+    console.log('[INFO] Build compilata non presente nel pacchetto ZIP: avvio compilazione automatica dai sorgenti...');
+  }
+
+  const built = buildFromSource();
+  if (built) {
+    if (isBuildFresh(defaultDistDir) || hasUsableBuild(defaultDistDir)) {
+      DIST_DIR = defaultDistDir;
+    } else if (hasUsableBuild(APP_DIST_DIR)) {
+      DIST_DIR = APP_DIST_DIR;
+    }
+    const activeJs = getReferencedBundleInDir(DIST_DIR, '.js');
+    console.log(`\n[OK] Aggiornamento completato! Bundle attivo: ${activeJs ? path.basename(activeJs) : 'n/d'} (hash ${CURRENT_SOURCE_HASH.slice(0, 8)})\n`);
+    return true;
+  }
+
+  // Fallback se offline e senza node_modules
+  if (hasUsableBuild(defaultDistDir)) {
+    DIST_DIR = defaultDistDir;
+    const activeJs = getReferencedBundleInDir(DIST_DIR, '.js');
+    console.warn(`[ATTENZIONE] Compilazione non riuscita: avvio build precedente in dist/ (${activeJs ? path.basename(activeJs) : 'n/d'}).`);
+    console.warn('             Collegati a Internet e rilancia 1_AVVIA_BREW_PANDA.bat per completare l\'aggiornamento.');
+    return true;
+  }
+  if (hasUsableBuild(APP_DIST_DIR)) {
+    DIST_DIR = APP_DIST_DIR;
+    const activeJs = getReferencedBundleInDir(DIST_DIR, '.js');
+    console.warn(`[ATTENZIONE] Compilazione non riuscita: avvio build precedente in app_dist/ (${activeJs ? path.basename(activeJs) : 'n/d'}).`);
+    console.warn('             Collegati a Internet e rilancia 1_AVVIA_BREW_PANDA.bat per completare l\'aggiornamento.');
+    return true;
+  }
+
+  console.warn('[ATTENZIONE] Impossibile avviare la compilazione locale. Verra\' mostrata la pagina diagnostica.');
   return false;
 }
 
@@ -277,11 +448,12 @@ function getDiagnosticHtml() {
 </head>
 <body>
   <div class="box">
-    <h1>🐼 Brew Panda v${APP_VERSION} — File Compilati Mancanti</h1>
-    <p>Il server locale è partito correttamente, ma nella cartella <code>app_dist/assets/</code> non sono presenti i file compilati (<code>.js</code> e <code>.css</code>).</p>
+    <h1>🐼 Brew Panda v${APP_VERSION} — Primo Avvio da Completare</h1>
+    <p>Il server locale è partito correttamente, ma la compilazione aggiornata dei file sorgente non è ancora stata completata.</p>
     <ul>
-      <li>Verifica di aver estratto <strong>tutto il contenuto dello ZIP</strong> scaricato (inclusa l'intera cartella <code>app_dist/assets/</code>) senza eliminare i file <code>brewpanda-*.js</code> e <code>brewpanda-*.css</code>.</li>
-      <li>I tuoi dati salvati in <code>data/profile/</code> e <code>data/backups/</code> sono al sicuro.</li>
+      <li>Assicurati che il PC sia <strong>connesso a Internet per questo primo avvio</strong>, poi chiudi e rilancia <code>1_AVVIA_BREW_PANDA.bat</code>: installerà automaticamente le dipendenze e compilerà l'app aggiornata.</li>
+      <li>Dal secondo avvio in poi (anche su chiavetta USB) funzionerà <strong>100% offline e all'istante</strong>.</li>
+      <li>I tuoi dati salvati in <code>data/profile/</code> e <code>data/backups/</code> restano sempre intatti al 100%.</li>
     </ul>
   </div>
 </body>
@@ -296,8 +468,16 @@ function startServer() {
       const cleanUrl = (req.url || '/').split('?')[0];
 
       if (req.method === 'GET' && cleanUrl === '/api/version') {
+        const activeJs = getReferencedBundleInDir(DIST_DIR, '.js');
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ ok: true, version: APP_VERSION, dir: ROOT_DIR }));
+        res.end(JSON.stringify({
+          ok: true,
+          version: APP_VERSION,
+          sourceHash: CURRENT_SOURCE_HASH.slice(0, 8),
+          bundle: activeJs ? path.basename(activeJs) : null,
+          activeDir: path.basename(DIST_DIR),
+          dir: ROOT_DIR
+        }));
         return;
       }
 
@@ -374,19 +554,19 @@ function startServer() {
       }
 
       if (!fs.existsSync(filePath)) {
+        const reqExt = path.extname(safeRelPath).toLowerCase();
         const altDist = path.resolve(APP_DIST_DIR, safeRelPath);
-        if (isSubPath(APP_DIST_DIR, altDist) && fs.existsSync(altDist)) {
+        if (isSubPath(APP_DIST_DIR, altDist) && fs.existsSync(altDist) && (reqExt !== '.js' && reqExt !== '.css' || isBuildFresh(APP_DIST_DIR))) {
           filePath = altDist;
         } else {
           // Fallback intelligente anti-schermata-bianca:
           // se il browser (o una vecchia cache) chiede un vecchio nome bundle in assets/*.js o assets/*.css,
-          // servi automaticamente il bundle .js / .css realmente presente in activeDir/assets o app_dist/assets!
-          const reqExt = path.extname(safeRelPath).toLowerCase();
+          // servi automaticamente il bundle esatto referenziato da index.html in activeDir!
           if (safeRelPath.startsWith('assets') && (reqExt === '.js' || reqExt === '.css')) {
             const fallbackBundle =
-              findActualBundleInDir(activeDir, reqExt) ||
-              findActualBundleInDir(APP_DIST_DIR, reqExt) ||
-              findActualBundleInDir(DIST_DIR, reqExt);
+              getReferencedBundleInDir(activeDir, reqExt) ||
+              (isBuildFresh(APP_DIST_DIR) ? getReferencedBundleInDir(APP_DIST_DIR, reqExt) : null) ||
+              getReferencedBundleInDir(DIST_DIR, reqExt);
             if (fallbackBundle && fs.existsSync(fallbackBundle)) {
               filePath = fallbackBundle;
             }
