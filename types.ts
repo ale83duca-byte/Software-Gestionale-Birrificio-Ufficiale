@@ -1,4 +1,5 @@
 export interface Movement {
+  ID?: string;
   DATA: string;
   TIPOLOGIA: string;
   NOME: string;

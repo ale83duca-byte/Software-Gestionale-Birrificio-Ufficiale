@@ -188,15 +188,31 @@ export default function App() {
             }
         }
         
+        let saveTimer: ReturnType<typeof setTimeout> | null = null;
+
         const handleDataSaved = () => {
             setShowSaveIndicator(true);
-            const timer = setTimeout(() => setShowSaveIndicator(false), 2000);
-            return () => clearTimeout(timer);
+            if (saveTimer) clearTimeout(saveTimer);
+            saveTimer = setTimeout(() => {
+                setShowSaveIndicator(false);
+                saveTimer = null;
+            }, 2000);
+        };
+
+        const handleDataSaveError = (event: Event) => {
+            const custom = event as CustomEvent<{ year?: string; message?: string }>;
+            const msg = custom.detail?.message || 'Spazio esaurito o errore di scrittura locale.';
+            showToast(`Attenzione: salvataggio non riuscito (${msg}).`, 'error');
         };
 
         window.addEventListener('data-saved', handleDataSaved);
-        return () => window.removeEventListener('data-saved', handleDataSaved);
-    }, []);
+        window.addEventListener('data-save-error', handleDataSaveError);
+        return () => {
+            if (saveTimer) clearTimeout(saveTimer);
+            window.removeEventListener('data-saved', handleDataSaved);
+            window.removeEventListener('data-save-error', handleDataSaveError);
+        };
+    }, [showToast]);
 
     const handleYearChange = (year: string) => {
         setSelectedYear(year);

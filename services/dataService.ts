@@ -409,6 +409,32 @@ const getDefaultData = (): BreweryData => ({
 
 let autoBackupTimeout: ReturnType<typeof setTimeout> | null = null;
 
+// Coda serializzata per anno per evitare race condition / lost update su operazioni concorrenti
+const yearOperationQueues = new Map<string, Promise<unknown>>();
+
+const enqueueYearOperation = <T>(year: string, operation: () => Promise<T>): Promise<T> => {
+    const prev = yearOperationQueues.get(year) || Promise.resolve();
+    const next = prev.catch(() => {}).then(operation);
+    yearOperationQueues.set(
+        year,
+        next.finally(() => {
+            if (yearOperationQueues.get(year) === next) {
+                yearOperationQueues.delete(year);
+            }
+        })
+    );
+    return next;
+};
+
+const generateMovementId = (): string => {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return `MOV_${crypto.randomUUID()}`;
+    }
+    return `MOV_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+};
+
+const ensureMovementId = (m: Movement): Movement => (m.ID && m.ID.trim() ? m : { ...m, ID: generateMovementId() });
+
 const scheduleLocalAutoBackup = () => {
     if (typeof window === 'undefined') return;
     if (autoBackupTimeout) clearTimeout(autoBackupTimeout);
@@ -417,7 +443,10 @@ const scheduleLocalAutoBackup = () => {
             const allData = await getAllBreweryData();
             await fetch('/api/auto-backup', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Requested-With': 'BrewPanda',
+                },
                 body: JSON.stringify(allData),
             });
         } catch {
@@ -437,17 +466,31 @@ export const getBreweryData = async (year: string): Promise<BreweryData | undefi
             data[key as BrewerySheet] = defaultData[key as BrewerySheet] as any;
         }
     }
+    if (Array.isArray(data.MOVIMENTAZIONE)) {
+        data.MOVIMENTAZIONE = data.MOVIMENTAZIONE.map(ensureMovementId);
+    }
     return data;
+};
+
+const persistBreweryDataDirect = async (year: string, data: BreweryData) => {
+    const db = await getDb();
+    await db.put('brewery_data', data, year);
+    if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('data-saved'));
+    }
+    scheduleLocalAutoBackup();
 };
 
 export const saveBreweryData = async (year: string, data: BreweryData) => {
     try {
-        const db = await getDb();
-        await db.put('brewery_data', data, year);
-        window.dispatchEvent(new CustomEvent('data-saved'));
-        scheduleLocalAutoBackup();
+        await enqueueYearOperation(year, () => persistBreweryDataDirect(year, data));
     } catch (error) {
         console.error("Failed to save brewery data.", error);
+        const message = error instanceof Error ? error.message : 'Errore imprevisto durante il salvataggio locale.';
+        if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('data-save-error', { detail: { year, message } }));
+        }
+        throw new Error(`Salvataggio fallito per l'anno ${year}: ${message}`);
     }
 };
 
@@ -856,60 +899,56 @@ const syncWithMovements = (movements: Movement[]) => {
 };
 
 export const addMovementsAndSync = async (year: string, newMovements: Movement[]) => {
-    const data = await getBreweryData(year) || getDefaultData();
-    data.MOVIMENTAZIONE.push(...newMovements);
+    await enqueueYearOperation(year, async () => {
+        const data = await getBreweryData(year) || getDefaultData();
+        const normalizedMovements = newMovements.map(ensureMovementId);
+        data.MOVIMENTAZIONE.push(...normalizedMovements);
 
-    // Update Price Database (scoped by TIPOLOGIA when available to avoid collisions between beer labels and raw ingredients)
-    newMovements.forEach(movement => {
-        if (movement.KG_LITRI_PZ > 0 && movement.PREZZO && movement.PREZZO > 0) {
-            const normTip = (movement.TIPOLOGIA || '').toUpperCase().trim();
-            const newItem: PriceDBItem = {
-                TIPOLOGIA: normTip || undefined,
-                NOME: movement.NOME.toUpperCase().trim(),
-                MARCA: (movement.MARCA || '').toUpperCase().trim(),
-                FORNITORE: (movement.FORNITORE || '').toUpperCase().trim(),
-                PREZZO: movement.PREZZO,
-                DATA_ULTIMO_CARICO: movement.DATA,
-            };
-            const index = data.PRICE_DATABASE.findIndex(item => {
-                const itemTip = (item.TIPOLOGIA || '').toUpperCase().trim();
-                const sameIdentity = item.NOME === newItem.NOME && item.MARCA === newItem.MARCA && item.FORNITORE === newItem.FORNITORE;
-                if (!sameIdentity) return false;
-                if (itemTip && normTip) return itemTip === normTip;
-                if (normTip === 'ETICHETTE') return itemTip === 'ETICHETTE';
-                return itemTip !== 'ETICHETTE';
-            });
-            if (index > -1) {
-                data.PRICE_DATABASE[index] = newItem;
-            } else {
-                data.PRICE_DATABASE.push(newItem);
+        // Update Price Database (scoped by TIPOLOGIA when available to avoid collisions between beer labels and raw ingredients)
+        normalizedMovements.forEach(movement => {
+            if (movement.KG_LITRI_PZ > 0 && movement.PREZZO && movement.PREZZO > 0) {
+                const normTip = (movement.TIPOLOGIA || '').toUpperCase().trim();
+                const newItem: PriceDBItem = {
+                    TIPOLOGIA: normTip || undefined,
+                    NOME: movement.NOME.toUpperCase().trim(),
+                    MARCA: (movement.MARCA || '').toUpperCase().trim(),
+                    FORNITORE: (movement.FORNITORE || '').toUpperCase().trim(),
+                    PREZZO: movement.PREZZO,
+                    DATA_ULTIMO_CARICO: movement.DATA,
+                };
+                const index = data.PRICE_DATABASE.findIndex(item => {
+                    const itemTip = (item.TIPOLOGIA || '').toUpperCase().trim();
+                    const sameIdentity = item.NOME === newItem.NOME && item.MARCA === newItem.MARCA && item.FORNITORE === newItem.FORNITORE;
+                    if (!sameIdentity) return false;
+                    if (itemTip && normTip) return itemTip === normTip;
+                    if (normTip === 'ETICHETTE') return itemTip === 'ETICHETTE';
+                    return itemTip !== 'ETICHETTE';
+                });
+                if (index > -1) {
+                    data.PRICE_DATABASE[index] = newItem;
+                } else {
+                    data.PRICE_DATABASE.push(newItem);
+                }
             }
-        }
-    });
+        });
 
-    const { magazzino, database } = syncWithMovements(data.MOVIMENTAZIONE);
-    data.MAGAZZINO = magazzino;
-    data.DATABASE = database;
-    await saveBreweryData(year, data);
+        const { magazzino, database } = syncWithMovements(data.MOVIMENTAZIONE);
+        data.MAGAZZINO = magazzino;
+        data.DATABASE = database;
+        await persistBreweryDataDirect(year, data);
+    });
 };
 
-export const updateMovementAndSync = async (year: string, originalIndex: number, updatedMovement: Movement) => {
-    const data = await getBreweryData(year);
-    if (!data || originalIndex < 0 || originalIndex >= data.MOVIMENTAZIONE.length) {
-        throw new Error("Movimento non trovato o non valido.");
-    }
-
-    data.MOVIMENTAZIONE[originalIndex] = updatedMovement;
-    
-    if (updatedMovement.KG_LITRI_PZ > 0 && updatedMovement.PREZZO && updatedMovement.PREZZO > 0) {
-        const normTip = (updatedMovement.TIPOLOGIA || '').toUpperCase().trim();
+const applyPriceUpdateFromMovement = (data: BreweryData, movement: Movement) => {
+    if (movement.KG_LITRI_PZ > 0 && movement.PREZZO && movement.PREZZO > 0) {
+        const normTip = (movement.TIPOLOGIA || '').toUpperCase().trim();
         const newItem: PriceDBItem = {
             TIPOLOGIA: normTip || undefined,
-            NOME: updatedMovement.NOME.toUpperCase().trim(),
-            MARCA: (updatedMovement.MARCA || '').toUpperCase().trim(),
-            FORNITORE: (updatedMovement.FORNITORE || '').toUpperCase().trim(),
-            PREZZO: updatedMovement.PREZZO,
-            DATA_ULTIMO_CARICO: updatedMovement.DATA,
+            NOME: movement.NOME.toUpperCase().trim(),
+            MARCA: (movement.MARCA || '').toUpperCase().trim(),
+            FORNITORE: (movement.FORNITORE || '').toUpperCase().trim(),
+            PREZZO: movement.PREZZO,
+            DATA_ULTIMO_CARICO: movement.DATA,
         };
         const index = data.PRICE_DATABASE.findIndex(item => {
             const itemTip = (item.TIPOLOGIA || '').toUpperCase().trim();
@@ -925,38 +964,94 @@ export const updateMovementAndSync = async (year: string, originalIndex: number,
             data.PRICE_DATABASE.push(newItem);
         }
     }
-
-    const { magazzino, database } = syncWithMovements(data.MOVIMENTAZIONE);
-    data.MAGAZZINO = magazzino;
-    data.DATABASE = database;
-    await saveBreweryData(year, data);
 };
 
-export const deleteMovementByIndexAndSync = async (year: string, index: number) => {
-    const data = await getBreweryData(year);
-    if (data && index >= 0 && index < data.MOVIMENTAZIONE.length) {
-        data.MOVIMENTAZIONE.splice(index, 1);
+export const updateMovementByIdAndSync = async (year: string, movementId: string, updatedMovement: Movement) => {
+    await enqueueYearOperation(year, async () => {
+        const data = await getBreweryData(year);
+        if (!data) {
+            throw new Error("Archivio annuale non trovato.");
+        }
+        const targetIndex = data.MOVIMENTAZIONE.findIndex(m => m.ID === movementId);
+        if (targetIndex === -1) {
+            throw new Error("Movimento non trovato o già modificato/eliminato.");
+        }
+
+        const withId: Movement = { ...updatedMovement, ID: movementId };
+        data.MOVIMENTAZIONE[targetIndex] = withId;
+        applyPriceUpdateFromMovement(data, withId);
+
         const { magazzino, database } = syncWithMovements(data.MOVIMENTAZIONE);
         data.MAGAZZINO = magazzino;
         data.DATABASE = database;
-        await saveBreweryData(year, data);
-    }
+        await persistBreweryDataDirect(year, data);
+    });
+};
+
+export const updateMovementAndSync = async (year: string, originalIndex: number, updatedMovement: Movement) => {
+    await enqueueYearOperation(year, async () => {
+        const data = await getBreweryData(year);
+        if (!data || originalIndex < 0 || originalIndex >= data.MOVIMENTAZIONE.length) {
+            throw new Error("Movimento non trovato o non valido.");
+        }
+
+        const existingId = data.MOVIMENTAZIONE[originalIndex].ID || updatedMovement.ID || generateMovementId();
+        const withId: Movement = { ...updatedMovement, ID: existingId };
+        data.MOVIMENTAZIONE[originalIndex] = withId;
+        applyPriceUpdateFromMovement(data, withId);
+
+        const { magazzino, database } = syncWithMovements(data.MOVIMENTAZIONE);
+        data.MAGAZZINO = magazzino;
+        data.DATABASE = database;
+        await persistBreweryDataDirect(year, data);
+    });
+};
+
+export const deleteMovementByIdAndSync = async (year: string, movementId: string) => {
+    await enqueueYearOperation(year, async () => {
+        const data = await getBreweryData(year);
+        if (!data) return;
+        const targetIndex = data.MOVIMENTAZIONE.findIndex(m => m.ID === movementId);
+        if (targetIndex === -1) return;
+        data.MOVIMENTAZIONE.splice(targetIndex, 1);
+        const { magazzino, database } = syncWithMovements(data.MOVIMENTAZIONE);
+        data.MAGAZZINO = magazzino;
+        data.DATABASE = database;
+        await persistBreweryDataDirect(year, data);
+    });
+};
+
+export const deleteMovementByIndexAndSync = async (year: string, index: number) => {
+    await enqueueYearOperation(year, async () => {
+        const data = await getBreweryData(year);
+        if (data && index >= 0 && index < data.MOVIMENTAZIONE.length) {
+            data.MOVIMENTAZIONE.splice(index, 1);
+            const { magazzino, database } = syncWithMovements(data.MOVIMENTAZIONE);
+            data.MAGAZZINO = magazzino;
+            data.DATABASE = database;
+            await persistBreweryDataDirect(year, data);
+        }
+    });
 };
 
 export const deleteMovementsByInvoiceAndSync = async (year: string, invoiceId: string) => {
-    const data = await getBreweryData(year);
-    if (!data) return;
-    data.MOVIMENTAZIONE = data.MOVIMENTAZIONE.filter(m => m.N_FATTURA !== invoiceId);
-    const { magazzino, database } = syncWithMovements(data.MOVIMENTAZIONE);
-    data.MAGAZZINO = magazzino;
-    data.DATABASE = database;
-    await saveBreweryData(year, data);
+    await enqueueYearOperation(year, async () => {
+        const data = await getBreweryData(year);
+        if (!data) return;
+        data.MOVIMENTAZIONE = data.MOVIMENTAZIONE.filter(m => m.N_FATTURA !== invoiceId);
+        const { magazzino, database } = syncWithMovements(data.MOVIMENTAZIONE);
+        data.MAGAZZINO = magazzino;
+        data.DATABASE = database;
+        await persistBreweryDataDirect(year, data);
+    });
 };
 
 export const saveDataToSheet = async <T extends BrewerySheet>(year: string, sheet: T, newData: BreweryData[T]) => {
-    const data = await getBreweryData(year) || getDefaultData();
-    data[sheet] = newData;
-    await saveBreweryData(year, data);
+    await enqueueYearOperation(year, async () => {
+        const data = await getBreweryData(year) || getDefaultData();
+        data[sheet] = newData;
+        await persistBreweryDataDirect(year, data);
+    });
 };
 
 export const upsertItemInSheet = async <T extends Exclude<keyof BreweryData, 'COST_COEFFICIENTS' | 'BREWERY_PROFILE' | 'GAS_TANK_CONFIG' | 'DDT_COUNTERS'>>(
@@ -965,13 +1060,15 @@ export const upsertItemInSheet = async <T extends Exclude<keyof BreweryData, 'CO
     item: NonNullable<BreweryData[T]>[number],
     uniqueKey: keyof NonNullable<BreweryData[T]>[number]
 ) => {
-    const data = await getBreweryData(year) || getDefaultData();
-    const sheetData = ((data[sheet] as any[]) || []).slice();
-    const index = sheetData.findIndex(i => i[uniqueKey] === (item as any)[uniqueKey]);
-    if (index > -1) sheetData[index] = item;
-    else sheetData.push(item);
-    data[sheet] = sheetData as BreweryData[T];
-    await saveBreweryData(year, data);
+    await enqueueYearOperation(year, async () => {
+        const data = await getBreweryData(year) || getDefaultData();
+        const sheetData = ((data[sheet] as any[]) || []).slice();
+        const index = sheetData.findIndex(i => i[uniqueKey] === (item as any)[uniqueKey]);
+        if (index > -1) sheetData[index] = item;
+        else sheetData.push(item);
+        data[sheet] = sheetData as BreweryData[T];
+        await persistBreweryDataDirect(year, data);
+    });
 };
 
 export const updateClientWithCascade = async (year: string, updatedClient: Cliente) => {
@@ -1246,8 +1343,8 @@ export const importAllBreweryData = async (rawPayload: unknown): Promise<{ impor
         throw new Error('Nessun archivio annuale valido trovato nel file di backup.');
     }
 
-    const db = await getDb();
-    await db.clear('brewery_data');
+    // 1. Prepara e normalizza TUTTI gli anni in memoria prima di toccare IndexedDB
+    const preparedEntries: Array<[string, BreweryData]> = [];
     const importedYears: string[] = [];
     let hadLegacyMissingModules = false;
 
@@ -1268,7 +1365,7 @@ export const importAllBreweryData = async (rawPayload: unknown): Promise<{ impor
         const normalizedYearData: BreweryData = {
             ...defaults,
             ...rawYearData,
-            MOVIMENTAZIONE: safeArray(rawYearData.MOVIMENTAZIONE),
+            MOVIMENTAZIONE: safeArray<Movement>(rawYearData.MOVIMENTAZIONE).map(ensureMovementId),
             DATABASE: safeArray(rawYearData.DATABASE),
             MAGAZZINO: safeArray(rawYearData.MAGAZZINO),
             COTTE_HEAD: safeArray(rawYearData.COTTE_HEAD),
@@ -1329,15 +1426,36 @@ export const importAllBreweryData = async (rawPayload: unknown): Promise<{ impor
 
         syncDdtCountersForYear(normalizedYearData, year);
 
-        await saveBreweryData(year, normalizedYearData);
+        preparedEntries.push([year, normalizedYearData]);
         importedYears.push(year);
     }
 
-    if (typeof window !== 'undefined' && hadLegacyMissingModules) {
-        try {
-            window.localStorage.setItem('brewpanda_pending_post_import_wizard', '1');
-        } catch {
-            // Ignora errori storage restrittivi
+    // 2. Scrittura ATOMICA in un'unica transazione readwrite: se fallisce, IndexedDB esegue rollback automatico
+    const db = await getDb();
+    const tx = db.transaction('brewery_data', 'readwrite');
+    try {
+        await tx.store.clear();
+        for (const [year, normalizedYearData] of preparedEntries) {
+            await tx.store.put(normalizedYearData, year);
+        }
+        await tx.done;
+    } catch (error) {
+        try { tx.abort(); } catch { /* transazione già chiusa/annullata */ }
+        console.error('Atomic backup import failed; existing data preserved.', error);
+        throw new Error(
+            `Importazione annullata senza modificare i dati esistenti: ${error instanceof Error ? error.message : 'errore di scrittura IndexedDB'}`
+        );
+    }
+
+    if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('data-saved'));
+        scheduleLocalAutoBackup();
+        if (hadLegacyMissingModules) {
+            try {
+                window.localStorage.setItem('brewpanda_pending_post_import_wizard', '1');
+            } catch {
+                // Ignora errori storage restrittivi
+            }
         }
     }
 

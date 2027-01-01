@@ -9,6 +9,7 @@
     "lint": "tsc --noEmit && eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "build": "tsc && vite build && node scripts/sync-app-dist.mjs",
     "build:offline": "tsc && vite build && node scripts/sync-app-dist.mjs",
+    "test": "node scripts/test-engines.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

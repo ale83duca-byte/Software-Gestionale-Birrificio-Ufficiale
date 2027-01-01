@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { getSheetData, deleteMovementByIndexAndSync } from '../services/dataService';
+import { getSheetData, deleteMovementByIdAndSync, deleteMovementByIndexAndSync } from '../services/dataService';
 import type { Movement } from '../types';
 import { COL_MOV } from '../constants';
 import { EditMovementModal } from './EditMovementModal';
@@ -14,7 +14,7 @@ export type MovementWithIndex = Movement & { originalIndex: number };
 
 export const MovementsView: React.FC<MovementsViewProps> = ({ selectedYear, searchTerm, onRefresh }) => {
     const [movements, setMovements] = useState<MovementWithIndex[]>([]);
-    const [contextMenu, setContextMenu] = useState<{ x: number; y: number; movementIndex: number } | null>(null);
+    const [contextMenu, setContextMenu] = useState<{ x: number; y: number; movementIndex: number; movementId?: string } | null>(null);
     const [editingMovement, setEditingMovement] = useState<MovementWithIndex | null>(null);
 
     useEffect(() => {
@@ -51,14 +51,18 @@ export const MovementsView: React.FC<MovementsViewProps> = ({ selectedYear, sear
         loadMovements();
     }, [selectedYear, searchTerm, onRefresh]);
 
-    const handleContextMenu = (e: React.MouseEvent, movementIndex: number) => {
+    const handleContextMenu = (e: React.MouseEvent, mov: MovementWithIndex) => {
         e.preventDefault();
-        setContextMenu({ x: e.clientX, y: e.clientY, movementIndex });
+        setContextMenu({ x: e.clientX, y: e.clientY, movementIndex: mov.originalIndex, movementId: mov.ID });
     };
 
-    const handleDelete = async (index: number) => {
+    const handleDelete = async (index: number, movementId?: string) => {
         if (window.confirm("Sei sicuro di voler eliminare questo movimento? L'azione è irreversibile.")) {
-            await deleteMovementByIndexAndSync(selectedYear, index);
+            if (movementId) {
+                await deleteMovementByIdAndSync(selectedYear, movementId);
+            } else {
+                await deleteMovementByIndexAndSync(selectedYear, index);
+            }
             onRefresh();
         }
         setContextMenu(null);
@@ -93,9 +97,9 @@ export const MovementsView: React.FC<MovementsViewProps> = ({ selectedYear, sear
                     <tbody>
                         {movements.map((mov) => (
                             <tr 
-                                key={mov.originalIndex} 
+                                key={mov.ID || mov.originalIndex} 
                                 className={`border-b border-slate-700 hover:bg-slate-600 ${isLoadMovement(mov) ? 'cursor-pointer' : 'cursor-context-menu'}`}
-                                onContextMenu={(e) => handleContextMenu(e, mov.originalIndex)}
+                                onContextMenu={(e) => handleContextMenu(e, mov)}
                                 onClick={() => { if (isLoadMovement(mov)) setEditingMovement(mov) }}
                             >
                                 {COL_MOV.map(col => (
@@ -120,7 +124,7 @@ export const MovementsView: React.FC<MovementsViewProps> = ({ selectedYear, sear
                     className="absolute z-10 bg-brew-dark border border-slate-600 rounded-md shadow-lg"
                 >
                     <button
-                        onClick={() => handleDelete(contextMenu.movementIndex)}
+                        onClick={() => handleDelete(contextMenu.movementIndex, contextMenu.movementId)}
                         className="w-full text-left px-4 py-2 text-sm text-red-500 hover:bg-brew-dark-secondary"
                     >
                         Elimina

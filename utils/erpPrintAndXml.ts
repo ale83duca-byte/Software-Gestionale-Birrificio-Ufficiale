@@ -34,6 +34,19 @@ const escapeXml = (value: string | number | undefined | null): string => {
         .replace(/'/g, '&apos;');
 };
 
+/**
+ * Neutralizza potenziali formule Excel (CWE-1236) nei campi testuali esportati.
+ */
+export const sanitizeExcelCell = <T>(value: T): T => {
+    if (typeof value === 'string' && value.length > 0 && /^[=+\-@\t\r]/.test(value)) {
+        return `'${value}` as unknown as T;
+    }
+    return value;
+};
+
+const sanitizeExcelAoa = (aoa: unknown[][]): unknown[][] =>
+    aoa.map(row => row.map(cell => sanitizeExcelCell(cell)));
+
 export const triggerA4PrintHtml = (html: string) => {
     const iframe = document.createElement('iframe');
     iframe.style.position = 'fixed';
@@ -543,7 +556,7 @@ export const exportExciseRegisterToExcel = (
         ]),
     ];
 
-    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    const ws = XLSX.utils.aoa_to_sheet(sanitizeExcelAoa(aoa));
     ws['!cols'] = [
         { wch: 14 }, { wch: 12 }, { wch: 12 }, { wch: 24 }, { wch: 18 },
         { wch: 12 }, { wch: 12 }, { wch: 22 }, { wch: 10 }, { wch: 16 },
@@ -569,41 +582,158 @@ const parseCapComuneProv = (raw: string | undefined) => {
     const match = clean.match(/(\d{5})\s+([A-Za-zÀ-ÿ'’\s-]+?)(?:\s*\(?([A-Z]{2})\)?)?$/);
     if (match) {
         return {
-            cap: match[1] || '00000',
-            comune: (match[2] || 'Comune').trim(),
-            provincia: (match[3] || 'RM').toUpperCase(),
+            cap: (match[1] || '').trim(),
+            comune: (match[2] || '').trim(),
+            provincia: (match[3] || '').toUpperCase().trim(),
         };
     }
     return {
-        cap: '00000',
-        comune: clean || 'Comune',
-        provincia: 'IT',
+        cap: '',
+        comune: '',
+        provincia: '',
     };
+};
+
+export interface IvaSummaryGroup {
+    aliquotaIva: number;
+    imponibile: number;
+    imposta: number;
+}
+
+export const computeIvaSummaryGroups = (lines: SummaryInvoice['lines']): IvaSummaryGroup[] => {
+    const map = new Map<number, number>();
+    for (const line of lines) {
+        const rate = Number.isFinite(line.aliquotaIva) ? Math.round(line.aliquotaIva * 100) / 100 : 0;
+        const imp = Number.isFinite(line.imponibile) ? line.imponibile : 0;
+        map.set(rate, (map.get(rate) || 0) + imp);
+    }
+    return Array.from(map.entries())
+        .sort((a, b) => b[0] - a[0])
+        .map(([aliquotaIva, rawImponibile]) => {
+            const imponibile = Math.round((rawImponibile + Number.EPSILON) * 100) / 100;
+            const imposta = Math.round(((imponibile * aliquotaIva) / 100 + Number.EPSILON) * 100) / 100;
+            return { aliquotaIva, imponibile, imposta };
+        });
+};
+
+export const buildProgressivoInvio = (numeroFattura: string, dataEmissioneIso: string): string => {
+    const yearPrefix = (dataEmissioneIso || '').slice(0, 4).replace(/\D/g, '') || '0000';
+    const seed = `${yearPrefix}|${(numeroFattura || '').trim().toUpperCase()}`;
+    // Hash FNV-1a 32-bit deterministico mappato su 5 caratteri base36 alfanumerici conformi allo schema SDI [A-Za-z0-9]{1,5}
+    let h = 2166136261;
+    for (let i = 0; i < seed.length; i++) {
+        h ^= seed.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    const base36 = (h >>> 0).toString(36).toUpperCase().padStart(5, '0').slice(-5);
+    return base36;
+};
+
+export const validateFatturaPaInvoice = (
+    invoice: SummaryInvoice,
+    profile: BreweryProfile,
+    client?: Cliente
+): string[] => {
+    const errors: string[] = [];
+
+    const cleanCedentePiva = (profile.partitaIva || '').replace(/\D/g, '');
+    if (!/^\d{11}$/.test(cleanCedentePiva)) {
+        errors.push('Cedente: Partita IVA mancante o non valida (richieste 11 cifre).');
+    }
+    if (!(profile.ragioneSociale || '').trim()) {
+        errors.push('Cedente: Ragione Sociale obbligatoria.');
+    }
+    if (!(profile.indirizzo || '').trim()) {
+        errors.push('Cedente: Indirizzo sede legale obbligatorio.');
+    }
+    const cedenteLoc = parseCapComuneProv(profile.capCittaProvincia);
+    if (!/^\d{5}$/.test(cedenteLoc.cap)) {
+        errors.push('Cedente: CAP mancante o non valido in "CAP Città (PR)" (richieste 5 cifre).');
+    }
+    if (!cedenteLoc.comune) {
+        errors.push('Cedente: Comune mancante in "CAP Città (PR)".');
+    }
+    if (!/^[A-Z]{2}$/.test(cedenteLoc.provincia)) {
+        errors.push('Cedente: sigla Provincia mancante o non valida (2 lettere, es. MI, RM).');
+    }
+
+    const cleanClientPiva = (client?.partitaIva || '').replace(/\D/g, '');
+    const cleanClientCf = (client?.codiceFiscale || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!cleanClientPiva && !cleanClientCf) {
+        errors.push('Cessionario: inserire Partita IVA (11 cifre) o Codice Fiscale valido.');
+    } else if (cleanClientPiva && !/^\d{11}$/.test(cleanClientPiva)) {
+        errors.push('Cessionario: Partita IVA non valida (richieste 11 cifre).');
+    } else if (!cleanClientPiva && cleanClientCf && !/^[A-Z0-9]{11,16}$/.test(cleanClientCf)) {
+        errors.push('Cessionario: Codice Fiscale non valido.');
+    }
+    if (!(client?.ragioneSociale || invoice.cliente || '').trim()) {
+        errors.push('Cessionario: Denominazione / Ragione Sociale obbligatoria.');
+    }
+    if (!(client?.sedeSociale || '').trim()) {
+        errors.push('Cessionario: Indirizzo sede legale obbligatorio.');
+    }
+    const parsedClientAddr = parseCapComuneProv(client?.sedeSociale);
+    const clientCap = (client?.cap?.trim() || parsedClientAddr.cap).replace(/\D/g, '');
+    const clientComune = (client?.comune?.trim() || parsedClientAddr.comune).trim();
+    const clientProv = (client?.provincia?.trim() || parsedClientAddr.provincia).toUpperCase().trim();
+    if (!/^\d{5}$/.test(clientCap)) {
+        errors.push('Cessionario: CAP mancante o non valido (richieste 5 cifre).');
+    }
+    if (!clientComune) {
+        errors.push('Cessionario: Comune mancante.');
+    }
+    if (!/^[A-Z]{2}$/.test(clientProv)) {
+        errors.push('Cessionario: sigla Provincia mancante o non valida (2 lettere).');
+    }
+
+    const sdiCode = (client?.codiceUnivocoSdi || '').toUpperCase().replace(/[^A-Z0-9]/g, '') || '0000000';
+    if (sdiCode.length !== 7) {
+        errors.push('Cessionario: Codice Univoco SDI deve avere esattamente 7 caratteri.');
+    }
+    if (sdiCode === '0000000' && !(client?.pec || '').trim()) {
+        errors.push('Cessionario: con Codice SDI "0000000" è obbligatorio indicare una PEC destinatario.');
+    }
+
+    if (!(invoice.numeroFattura || '').trim()) {
+        errors.push('Documento: Numero Fattura mancante.');
+    }
+    if (!Array.isArray(invoice.lines) || invoice.lines.length === 0) {
+        errors.push('Documento: nessuna riga di dettaglio presente in fattura.');
+    }
+
+    return errors;
 };
 
 /**
  * Genera e scarica il tracciato XML FatturaPA v1.2.2 (FPR12 — TD24 Fattura Differita da DDT).
+ * Blocca l'esportazione se mancano dati obbligatori SDI e raggruppa <DatiRiepilogo> per aliquota IVA reale.
  */
 export const downloadFatturaPaXml = (
     invoice: SummaryInvoice,
     profile: BreweryProfile,
     client?: Cliente
 ) => {
-    const cleanCedentePiva = (profile.partitaIva || '').replace(/\D/g, '') || '00000000000';
+    const validationErrors = validateFatturaPaInvoice(invoice, profile, client);
+    if (validationErrors.length > 0) {
+        throw new Error(`Esportazione XML FatturaPA bloccata — correggi i campi obbligatori:\n- ${validationErrors.join('\n- ')}`);
+    }
+
+    const cleanCedentePiva = (profile.partitaIva || '').replace(/\D/g, '');
     const cleanClientPiva = (client?.partitaIva || '').replace(/\D/g, '');
     const cleanClientCf = (client?.codiceFiscale || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
     const sdiCode = (client?.codiceUnivocoSdi || '').toUpperCase().replace(/[^A-Z0-9]/g, '') || '0000000';
 
     const cedenteLoc = parseCapComuneProv(profile.capCittaProvincia);
+    const parsedClientAddr = parseCapComuneProv(client?.sedeSociale);
     const clientLoc = {
-        cap: client?.cap?.trim() || parseCapComuneProv(client?.sedeSociale).cap,
-        comune: client?.comune?.trim() || parseCapComuneProv(client?.sedeSociale).comune,
-        provincia: (client?.provincia?.trim() || parseCapComuneProv(client?.sedeSociale).provincia).slice(0, 2).toUpperCase(),
+        cap: (client?.cap?.trim() || parsedClientAddr.cap).replace(/\D/g, ''),
+        comune: (client?.comune?.trim() || parsedClientAddr.comune).trim(),
+        provincia: (client?.provincia?.trim() || parsedClientAddr.provincia).slice(0, 2).toUpperCase(),
     };
 
-    const progressivoInvio = invoice.numeroFattura.replace(/[^A-Za-z0-9]/g, '').slice(-5).padStart(5, '0');
     const dataEmissioneIso = toIsoDateFromIt(invoice.dataEmissione);
     const dataScadenzaIso = toIsoDateFromIt(invoice.dataScadenzaPagamento);
+    const progressivoInvio = buildProgressivoInvio(invoice.numeroFattura, dataEmissioneIso);
 
     // Mappa linee per ordine DDT per generare <DatiDDT> conformi art. 21 DPR 633/72
     const linesByOrderId = new Map<string, number[]>();
@@ -637,6 +767,20 @@ export const downloadFatturaPaXml = (
         <AliquotaIVA>${line.aliquotaIva.toFixed(2)}</AliquotaIVA>
       </DettaglioLinee>`).join('');
 
+    const ivaSummaryGroups = computeIvaSummaryGroups(invoice.lines);
+    const datiRiepilogoXml = ivaSummaryGroups.map(grp => `
+      <DatiRiepilogo>
+        <AliquotaIVA>${grp.aliquotaIva.toFixed(2)}</AliquotaIVA>${grp.aliquotaIva === 0 ? `
+        <Natura>N2.2</Natura>` : ''}
+        <ImponibileImporto>${grp.imponibile.toFixed(2)}</ImponibileImporto>
+        <Imposta>${grp.imposta.toFixed(2)}</Imposta>
+        <EsigibilitaIVA>I</EsigibilitaIVA>
+      </DatiRiepilogo>`).join('');
+
+    const totalImponibile = ivaSummaryGroups.reduce((s, g) => s + g.imponibile, 0);
+    const totalIva = ivaSummaryGroups.reduce((s, g) => s + g.imposta, 0);
+    const totalDocumento = Math.round((totalImponibile + totalIva + Number.EPSILON) * 100) / 100;
+
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <p:FatturaElettronica versione="FPR12" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" xmlns:p="http://ivaservizi.agenziaentrate.gov.it/docs/xsd/fatture/v1.2" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <FatturaElettronicaHeader>
@@ -647,8 +791,8 @@ export const downloadFatturaPaXml = (
       </IdTrasmittente>
       <ProgressivoInvio>${escapeXml(progressivoInvio)}</ProgressivoInvio>
       <FormatoTrasmissione>FPR12</FormatoTrasmissione>
-      <CodiceDestinatario>${escapeXml(sdiCode.padEnd(7, '0').slice(0, 7))}</CodiceDestinatario>${sdiCode === '0000000' && client?.pec ? `
-      <PECDestinatario>${escapeXml(client.pec)}</PECDestinatario>` : ''}
+      <CodiceDestinatario>${escapeXml(sdiCode)}</CodiceDestinatario>${sdiCode === '0000000' && client?.pec ? `
+      <PECDestinatario>${escapeXml(client.pec.trim())}</PECDestinatario>` : ''}
     </DatiTrasmissione>
     <CedentePrestatore>
       <DatiAnagrafici>
@@ -658,15 +802,15 @@ export const downloadFatturaPaXml = (
         </IdFiscaleIVA>${profile.codiceFiscale ? `
         <CodiceFiscale>${escapeXml(profile.codiceFiscale.toUpperCase().replace(/[^A-Z0-9]/g, ''))}</CodiceFiscale>` : ''}
         <Anagrafica>
-          <Denominazione>${escapeXml(profile.ragioneSociale)}</Denominazione>
+          <Denominazione>${escapeXml(profile.ragioneSociale.trim())}</Denominazione>
         </Anagrafica>
         <RegimeFiscale>${escapeXml(profile.regimeFiscale || 'RF01')}</RegimeFiscale>
       </DatiAnagrafici>
       <Sede>
-        <Indirizzo>${escapeXml(profile.indirizzo || 'Via Sede Legale 1')}</Indirizzo>
-        <CAP>${escapeXml(cedenteLoc.cap.padEnd(5, '0').slice(0, 5))}</CAP>
-        <Comune>${escapeXml(cedenteLoc.comune)}</Comune>${cedenteLoc.provincia.length === 2 ? `
-        <Provincia>${escapeXml(cedenteLoc.provincia)}</Provincia>` : ''}
+        <Indirizzo>${escapeXml(profile.indirizzo.trim())}</Indirizzo>
+        <CAP>${escapeXml(cedenteLoc.cap)}</CAP>
+        <Comune>${escapeXml(cedenteLoc.comune)}</Comune>
+        <Provincia>${escapeXml(cedenteLoc.provincia)}</Provincia>
         <Nazione>IT</Nazione>
       </Sede>
     </CedentePrestatore>
@@ -676,17 +820,16 @@ export const downloadFatturaPaXml = (
           <IdPaese>IT</IdPaese>
           <IdCodice>${escapeXml(cleanClientPiva)}</IdCodice>
         </IdFiscaleIVA>` : ''}${cleanClientCf ? `
-        <CodiceFiscale>${escapeXml(cleanClientCf)}</CodiceFiscale>` : (!cleanClientPiva ? `
-        <CodiceFiscale>00000000000</CodiceFiscale>` : '')}
+        <CodiceFiscale>${escapeXml(cleanClientCf)}</CodiceFiscale>` : ''}
         <Anagrafica>
-          <Denominazione>${escapeXml(client?.ragioneSociale || invoice.cliente)}</Denominazione>
+          <Denominazione>${escapeXml((client?.ragioneSociale || invoice.cliente).trim())}</Denominazione>
         </Anagrafica>
       </DatiAnagrafici>
       <Sede>
-        <Indirizzo>${escapeXml(client?.sedeSociale || 'Sede Cliente')}</Indirizzo>
-        <CAP>${escapeXml(clientLoc.cap.padEnd(5, '0').slice(0, 5))}</CAP>
-        <Comune>${escapeXml(clientLoc.comune)}</Comune>${clientLoc.provincia.length === 2 ? `
-        <Provincia>${escapeXml(clientLoc.provincia)}</Provincia>` : ''}
+        <Indirizzo>${escapeXml((client?.sedeSociale || '').trim())}</Indirizzo>
+        <CAP>${escapeXml(clientLoc.cap)}</CAP>
+        <Comune>${escapeXml(clientLoc.comune)}</Comune>
+        <Provincia>${escapeXml(clientLoc.provincia)}</Provincia>
         <Nazione>IT</Nazione>
       </Sede>
     </CessionarioCommittente>
@@ -698,24 +841,18 @@ export const downloadFatturaPaXml = (
         <Divisa>EUR</Divisa>
         <Data>${escapeXml(dataEmissioneIso)}</Data>
         <Numero>${escapeXml(invoice.numeroFattura)}</Numero>
-        <ImportoTotaleDocumento>${invoice.totaleDocumento.toFixed(2)}</ImportoTotaleDocumento>
+        <ImportoTotaleDocumento>${totalDocumento.toFixed(2)}</ImportoTotaleDocumento>
         <Causale>${escapeXml(`Fattura differita riepilogativa DDT (${invoice.ddtReferences.map(d => d.numeroDdt).join(', ')})`.slice(0, 200))}</Causale>
       </DatiGeneraliDocumento>${datiDdtXml}
     </DatiGenerali>
-    <DatiBeniServizi>${dettaglioLineeXml}
-      <DatiRiepilogo>
-        <AliquotaIVA>22.00</AliquotaIVA>
-        <ImponibileImporto>${invoice.imponibileTotale.toFixed(2)}</ImponibileImporto>
-        <Imposta>${invoice.ivaTotale.toFixed(2)}</Imposta>
-        <EsigibilitaIVA>I</EsigibilitaIVA>
-      </DatiRiepilogo>
+    <DatiBeniServizi>${dettaglioLineeXml}${datiRiepilogoXml}
     </DatiBeniServizi>
     <DatiPagamento>
       <CondizioniPagamento>TP02</CondizioniPagamento>
       <DettaglioPagamento>
         <ModalitaPagamento>${escapeXml(invoice.modalitaPagamento)}</ModalitaPagamento>
         <DataScadenzaPagamento>${escapeXml(dataScadenzaIso)}</DataScadenzaPagamento>
-        <ImportoPagamento>${invoice.totaleDocumento.toFixed(2)}</ImportoPagamento>${profile.iban ? `
+        <ImportoPagamento>${totalDocumento.toFixed(2)}</ImportoPagamento>${profile.iban ? `
         <IBAN>${escapeXml(profile.iban.replace(/\s+/g, '').toUpperCase())}</IBAN>` : ''}
       </DettaglioPagamento>
     </DatiPagamento>
@@ -827,7 +964,7 @@ export const printCourtesyInvoiceA4 = (
         <table style="width:280px;">
             <tbody>
                 <tr><th>Totale Imponibile</th><td class="num">€ ${invoice.imponibileTotale.toFixed(2)}</td></tr>
-                <tr><th>IVA 22%</th><td class="num">€ ${invoice.ivaTotale.toFixed(2)}</td></tr>
+                ${computeIvaSummaryGroups(invoice.lines).map(g => `<tr><th>IVA ${g.aliquotaIva.toFixed(g.aliquotaIva % 1 === 0 ? 0 : 2)}%</th><td class="num">€ ${g.imposta.toFixed(2)}</td></tr>`).join('')}
                 <tr style="font-size:13px; background:#f1f5f9;"><th>TOTALE FATTURA</th><td class="num"><strong>€ ${invoice.totaleDocumento.toFixed(2)}</strong></td></tr>
             </tbody>
         </table>
@@ -1283,7 +1420,7 @@ export const exportAdmDestructionToExcel = (
             r.note || '',
         ]),
     ];
-    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    const ws = XLSX.utils.aoa_to_sheet(sanitizeExcelAoa(aoa));
     XLSX.utils.book_append_sheet(wb, ws, `Distruzioni_ADM_${year}`);
     XLSX.writeFile(wb, `Comunicazione_Distruzione_ADM_${year}.xlsx`);
 };

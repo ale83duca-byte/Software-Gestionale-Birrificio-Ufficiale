@@ -7,7 +7,8 @@ const escapeHtml = (val: string | number | undefined | null): string => {
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 };
 
 const getLitersForFormat = (format: string): number => {
@@ -210,13 +211,21 @@ export const printOrderDDT = (
             </div>
             <div class="muted" style="margin-top:6px;">Annotazioni / Note consegna: ____________________________________________________________________</div>
         </div>
-        ${isPricedOrder ? `
+        ${isPricedOrder ? (() => {
+            const effectiveIvaPct = order.totalNet > 0
+                ? Math.round((order.iva / order.totalNet) * 10000) / 100
+                : 0;
+            const ivaLabel = order.totalNet > 0
+                ? `IVA (${effectiveIvaPct.toFixed(effectiveIvaPct % 1 === 0 ? 0 : 2)}%):`
+                : 'IVA:';
+            return `
         <div class="fiscal-box">
             <div class="fiscal-line"><span>Imponibile Netto:</span><strong>€ ${order.totalNet.toFixed(2)}</strong></div>
-            <div class="fiscal-line"><span>IVA (22%):</span><span>€ ${order.iva.toFixed(2)}</span></div>
+            <div class="fiscal-line"><span>${ivaLabel}</span><span>€ ${order.iva.toFixed(2)}</span></div>
             <div class="fiscal-line fiscal-grand"><span>TOTALE DOC.:</span><span>€ ${order.totalGross.toFixed(2)}</span></div>
         </div>
-        ` : ''}
+        `;
+        })() : ''}
     </div>
 
     <div class="transport-grid">

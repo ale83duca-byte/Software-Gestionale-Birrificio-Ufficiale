@@ -158,8 +158,8 @@ export const ExciseAndInvoicingView: React.FC<ExciseAndInvoicingViewProps> = ({
     };
 
     const effectiveRate = useMemo(
-        () => resolveEffectiveExciseRate(bracketDraft, breweryData?.COST_COEFFICIENTS?.coefficiente_accise),
-        [bracketDraft, breweryData]
+        () => resolveEffectiveExciseRate(bracketDraft, breweryData?.COST_COEFFICIENTS?.coefficiente_accise, selectedYear),
+        [bracketDraft, breweryData, selectedYear]
     );
 
     const activeBracketOption = useMemo(
@@ -1500,9 +1500,17 @@ export const ExciseAndInvoicingView: React.FC<ExciseAndInvoicingViewProps> = ({
                                                         <div className="inline-flex items-center gap-1.5">
                                                             <button
                                                                 type="button"
-                                                                onClick={() =>
-                                                                    downloadFatturaPaXml(inv, profile, clientObj)
-                                                                }
+                                                                onClick={() => {
+                                                                    try {
+                                                                        downloadFatturaPaXml(inv, profile, clientObj);
+                                                                        showToast(`XML FatturaPA ${inv.numeroFattura} scaricato.`, 'success');
+                                                                    } catch (err) {
+                                                                        showToast(
+                                                                            err instanceof Error ? err.message : 'Errore nella generazione XML FatturaPA.',
+                                                                            'error'
+                                                                        );
+                                                                    }
+                                                                }}
                                                                 className="px-2.5 py-1 rounded bg-brew-accent text-brew-dark text-xs font-bold hover:opacity-90"
                                                                 title="Scarica file XML FatturaPA v1.2.2 (TD24) per Sistema di Interscambio SDI"
                                                             >

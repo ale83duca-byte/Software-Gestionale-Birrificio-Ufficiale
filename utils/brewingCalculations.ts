@@ -178,57 +178,96 @@ export const buildYeastGenealogy = (
 };
 
 /**
- * Aliquote accisa birra Italia (TUA D.Lgs. 504/1995 art. 35 — base ordinaria € 2,99 / ettolitro-grado Plato).
+ * Aliquote accisa birra Italia (TUA D.Lgs. 504/1995 art. 35).
+ * Storico annuale aliquota base ordinaria (€ / ettolitro-grado Plato).
+ * Consente la fedeltà storica degli anni chiusi e aggiornamenti normativi futuri senza toccare il codice di calcolo.
  */
 export const ADM_BASE_EXCISE_EUR_HL_PLATO = 2.99;
+
+export const ADM_BASE_EXCISE_BY_YEAR: Record<number, number> = {
+    2022: 2.99,
+    2023: 2.99,
+    2024: 2.99,
+    2025: 2.99,
+    2026: 2.99,
+    2027: 2.99,
+};
+
+export const getBaseExciseRateForYear = (fiscalYear?: string | number): number => {
+    if (fiscalYear !== undefined && fiscalYear !== null && String(fiscalYear).trim() !== '') {
+        const y = parseInt(String(fiscalYear), 10);
+        if (Number.isFinite(y) && ADM_BASE_EXCISE_BY_YEAR[y] !== undefined) {
+            return ADM_BASE_EXCISE_BY_YEAR[y];
+        }
+    }
+    return ADM_BASE_EXCISE_EUR_HL_PLATO;
+};
+
+const round3 = (n: number): number => Math.round((n + Number.EPSILON) * 1000) / 1000;
 
 export const EXCISE_BRACKET_OPTIONS: Array<{
     value: ExciseBracket;
     label: string;
     reductionLabel: string;
+    reductionFactor: number;
     rateEurHlPlato: number;
 }> = [
     {
         value: 'MICRO_50',
         label: 'Microbirrificio Artigianale (fino a 10.000 hL/anno)',
         reductionLabel: 'Riduzione -50%',
-        rateEurHlPlato: 1.495,
+        reductionFactor: 0.5,
+        rateEurHlPlato: round3(ADM_BASE_EXCISE_EUR_HL_PLATO * 0.5),
     },
     {
         value: 'ARTIGIANALE_30',
         label: 'Birrificio Artigianale (10.001 – 30.000 hL/anno)',
         reductionLabel: 'Riduzione -30%',
-        rateEurHlPlato: 2.093,
+        reductionFactor: 0.7,
+        rateEurHlPlato: round3(ADM_BASE_EXCISE_EUR_HL_PLATO * 0.7),
     },
     {
         value: 'ARTIGIANALE_20',
         label: 'Birrificio Artigianale (30.001 – 60.000 hL/anno)',
         reductionLabel: 'Riduzione -20%',
-        rateEurHlPlato: 2.392,
+        reductionFactor: 0.8,
+        rateEurHlPlato: round3(ADM_BASE_EXCISE_EUR_HL_PLATO * 0.8),
     },
     {
         value: 'ORDINARIA',
         label: 'Aliquota Ordinaria (> 60.000 hL/anno)',
         reductionLabel: 'Aliquota piena',
-        rateEurHlPlato: 2.99,
+        reductionFactor: 1.0,
+        rateEurHlPlato: ADM_BASE_EXCISE_EUR_HL_PLATO,
     },
     {
         value: 'PERSONALIZZATA',
         label: 'Coefficiente Personalizzato (da Parametri Costi)',
         reductionLabel: 'Manuale',
-        rateEurHlPlato: 2.99,
+        reductionFactor: 1.0,
+        rateEurHlPlato: ADM_BASE_EXCISE_EUR_HL_PLATO,
     },
 ];
 
+export const getExciseOptionsForYear = (fiscalYear?: string | number) => {
+    const baseRate = getBaseExciseRateForYear(fiscalYear);
+    return EXCISE_BRACKET_OPTIONS.map(opt => ({
+        ...opt,
+        rateEurHlPlato: opt.value === 'PERSONALIZZATA' ? baseRate : round3(baseRate * opt.reductionFactor),
+    }));
+};
+
 export const resolveEffectiveExciseRate = (
     bracket: ExciseBracket | undefined,
-    customCoeff?: number
+    customCoeff?: number,
+    fiscalYear?: string | number
 ): number => {
+    const baseRate = getBaseExciseRateForYear(fiscalYear);
     if (!bracket || bracket === 'PERSONALIZZATA') {
-        return customCoeff && customCoeff > 0 ? customCoeff : ADM_BASE_EXCISE_EUR_HL_PLATO;
+        return customCoeff && customCoeff > 0 ? customCoeff : baseRate;
     }
     const found = EXCISE_BRACKET_OPTIONS.find(b => b.value === bracket);
-    return found ? found.rateEurHlPlato : ADM_BASE_EXCISE_EUR_HL_PLATO;
+    return found ? round3(baseRate * found.reductionFactor) : baseRate;
 };
 
 /**

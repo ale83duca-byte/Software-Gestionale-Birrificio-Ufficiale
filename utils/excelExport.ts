@@ -21,6 +21,19 @@ import {
     parseSteelKegFormat,
 } from '../services/dataService';
 import type { MergedConsumedIngredientRow } from './ingredientGroupingEngine';
+import { sanitizeExcelCell } from './erpPrintAndXml';
+
+const sanitizeExcelAoa = (rows: any[][]): any[][] =>
+    rows.map(row => (Array.isArray(row) ? row.map(cell => sanitizeExcelCell(cell)) : row));
+
+const sanitizeExcelObjects = (rows: Record<string, any>[]): Record<string, any>[] =>
+    rows.map(row => {
+        const clean: Record<string, any> = {};
+        for (const [k, v] of Object.entries(row)) {
+            clean[k] = sanitizeExcelCell(v);
+        }
+        return clean;
+    });
 
 const headerStyle = { font: { bold: true, color: { rgb: "ECF0F1" } }, fill: { fgColor: { rgb: "34495e" } }, alignment: { horizontal: 'center' } };
 const titleStyle = { font: { bold: true, sz: 18 }, alignment: { horizontal: 'center' } };
@@ -144,7 +157,7 @@ function appendStyledDossierSheet(
     merges: XLSX.Range[],
     orientation: 'portrait' | 'landscape'
 ) {
-    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    const ws = XLSX.utils.aoa_to_sheet(sanitizeExcelAoa(aoa));
     ws['!cols'] = getColumnWidths(aoa);
     ws['!merges'] = merges;
     ws['!pageSetup'] = { orientation, paper: 9, fitToWidth: 1, fitToHeight: 0 };
@@ -838,7 +851,7 @@ function generateAndDownloadInventory(inventory: Movement[], year: string) {
             .map(item => [item.TIPOLOGIA, item.NOME, item.MARCA, item.KG_LITRI_PZ])
     ];
     
-    const ws = XLSX.utils.aoa_to_sheet(ws_data);
+    const ws = XLSX.utils.aoa_to_sheet(sanitizeExcelAoa(ws_data));
     ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 3 } }];
     ws['!cols'] = getColumnWidths(ws_data);
     ws['!pageSetup'] = { orientation: 'portrait', paper: 9 };
@@ -954,7 +967,7 @@ export const exportCostAnalysisToExcel = (
     ws_data.push([null, null, 'PREZZO EFFETTIVO AL LITRO (SOLO BIRRA)', analysisSummary.beerPricePerLiter]);
     styles[`C${ws_data.length}`] = totalLabelStyle; styles[`D${ws_data.length}`] = totalValueStyle;
 
-    const ws = XLSX.utils.aoa_to_sheet(ws_data);
+    const ws = XLSX.utils.aoa_to_sheet(sanitizeExcelAoa(ws_data));
     ws['!cols'] = getColumnWidths(ws_data);
     ws['!pageSetup'] = { orientation: 'portrait', paper: 9 };
     ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: packagingCols - 1 } }];
@@ -1017,7 +1030,7 @@ export const exportBrewSheetToExcel = (
     ws_data.push(['NOTE']); styles[`A${ws_data.length}`] = sectionTitleStyle;
     ws_data.push([header.NOTE || 'Nessuna nota.']);
     
-    const ws = XLSX.utils.aoa_to_sheet(ws_data);
+    const ws = XLSX.utils.aoa_to_sheet(sanitizeExcelAoa(ws_data));
     ws['!cols'] = getColumnWidths(ws_data);
     ws['!pageSetup'] = { orientation: 'portrait', paper: 9 };
     ws['!merges'] = [ XLSX.utils.decode_range('A1:D1'), { s: {r: ws_data.length-1, c: 0}, e: {r: ws_data.length-1, c: 3} }];
@@ -1094,7 +1107,7 @@ export const exportQuoteToExcel = (
     ws_data.push([null, null, 'PREZZO AL LITRO (BIRRA)', analysisSummary.beerPricePerLiter]);
     styles[`C${ws_data.length}`] = totalLabelStyle; styles[`D${ws_data.length}`] = totalValueStyle;
 
-    const ws = XLSX.utils.aoa_to_sheet(ws_data);
+    const ws = XLSX.utils.aoa_to_sheet(sanitizeExcelAoa(ws_data));
     ws['!cols'] = getColumnWidths(ws_data);
     ws['!pageSetup'] = { orientation: 'portrait', paper: 9 };
     ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: packagingCols - 1 } }];
@@ -1173,7 +1186,7 @@ export const exportPackagedBeerOrderToExcel = (
     styles[`E${ws_data.length}`] = { font: { bold: true, sz: 12 }, alignment: { horizontal: 'right' } };
     styles[`F${ws_data.length}`] = { font: { bold: true, sz: 14 } };
 
-    const ws = XLSX.utils.aoa_to_sheet(ws_data);
+    const ws = XLSX.utils.aoa_to_sheet(sanitizeExcelAoa(ws_data));
     ws['!cols'] = getColumnWidths(ws_data);
     ws['!pageSetup'] = { orientation: 'portrait', paper: 9 };
     ws['!merges'] = [
@@ -1219,7 +1232,7 @@ export const exportAllDataToExcel = (allData: Record<string, BreweryData>) => {
         });
 
         if (combinedData.length > 0) {
-            const ws = XLSX.utils.json_to_sheet(combinedData);
+            const ws = XLSX.utils.json_to_sheet(sanitizeExcelObjects(combinedData));
             
             const aoaDataForWidth = [Object.keys(combinedData[0] || {}), ...combinedData.map(row => Object.values(row))];
             ws['!cols'] = getColumnWidths(aoaDataForWidth);

@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { Modal } from './Modal';
-import { updateMovementAndSync, getBreweryData, isInternalOwner } from '../services/dataService';
+import { updateMovementByIdAndSync, updateMovementAndSync, getBreweryData, isInternalOwner } from '../services/dataService';
 import type { Movement } from '../types';
 import { TIPOLOGIE_PRODOTTI, STD_NOMI_MAGAZZINO, LABEL_FORMATS } from '../constants';
 import { useToast } from '../hooks/useToast';
@@ -120,7 +120,11 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({ selectedYe
         };
         
         try {
-            await updateMovementAndSync(selectedYear, movementToEdit.originalIndex, updatedMovement);
+            if (movementToEdit.ID) {
+                await updateMovementByIdAndSync(selectedYear, movementToEdit.ID, updatedMovement);
+            } else {
+                await updateMovementAndSync(selectedYear, movementToEdit.originalIndex, updatedMovement);
+            }
             showToast("Movimento aggiornato con successo!", 'success');
             onClose();
         } catch (error: any) {

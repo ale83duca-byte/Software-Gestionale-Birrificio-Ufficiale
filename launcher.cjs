@@ -482,21 +482,56 @@ function startServer() {
       }
 
       if (req.method === 'POST' && cleanUrl === '/api/auto-backup') {
-        let body = '';
+        const allowedHosts = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
+        const allowedOrigins = new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`]);
+        const hostHeader = String(req.headers.host || '').toLowerCase();
+        const originHeader = req.headers.origin ? String(req.headers.origin).toLowerCase() : '';
+        const secFetchSite = req.headers['sec-fetch-site'] ? String(req.headers['sec-fetch-site']).toLowerCase() : '';
+        const requestedWith = String(req.headers['x-requested-with'] || '');
+
+        if (!allowedHosts.has(hostHeader)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Host non autorizzato' }));
+          return;
+        }
+        if (originHeader && !allowedOrigins.has(originHeader)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Origine non autorizzata' }));
+          return;
+        }
+        if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Richiesta cross-site bloccata' }));
+          return;
+        }
+        if (!originHeader && requestedWith !== 'BrewPanda') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Intestazione di origine richiesta' }));
+          return;
+        }
+
+        const MAX_BACKUP_BYTES = 50 * 1024 * 1024;
+        const chunks = [];
+        let totalBytes = 0;
         let aborted = false;
         req.on('data', chunk => {
-          body += chunk;
-          if (body.length > 50 * 1024 * 1024) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > MAX_BACKUP_BYTES) {
             aborted = true;
+            chunks.length = 0;
             res.writeHead(413, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: false, error: 'Payload troppo grande' }));
+            res.end(JSON.stringify({ ok: false, error: 'Payload troppo grande (limite 50 MB)' }));
             req.destroy();
+            return;
           }
+          chunks.push(buf);
         });
         req.on('end', () => {
           if (aborted) return;
           try {
-            saveLocalJsonBackup(body);
+            const rawBody = Buffer.concat(chunks).toString('utf8');
+            saveLocalJsonBackup(rawBody);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: true }));
           } catch (err) {
@@ -616,7 +651,7 @@ function startServer() {
             'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0',
             'Pragma': 'no-cache',
             'Expires': '0',
-            'Access-Control-Allow-Origin': '*'
+            'X-Content-Type-Options': 'nosniff'
           });
           res.end(content);
         });
