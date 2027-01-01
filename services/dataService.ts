@@ -119,7 +119,7 @@ export const DEFAULT_KEG_FLEET_CONFIG: KegFleetConfigItem[] = [
 ];
 
 export const DEFAULT_BREWERY_PROFILE: BreweryProfile = {
-    ragioneSociale: 'BIRRIFICIO ALVERESE',
+    ragioneSociale: 'BIRRIFICIO CENTRALE',
     indirizzo: '',
     capCittaProvincia: '',
     partitaIva: '',
@@ -132,7 +132,7 @@ export const DEFAULT_BREWERY_PROFILE: BreweryProfile = {
     iban: '',
     regimeFiscale: 'RF01',
     scaglioneAccisa: 'MICRO_50',
-    internalClientName: 'ALVERESE',
+    internalClientName: 'INTERNO',
 };
 
 export const getEffectiveBreweryProfile = (data?: Partial<BreweryData> | null): BreweryProfile => {

@@ -138,7 +138,7 @@ export const NetlifyDeployGuideView: React.FC = () => {
           </div>
 
           <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-            Inserisci il nome scelto su Netlify (ad esempio <strong>birrificio-rossi</strong>). Il sistema genera automaticamente il link esatto e il <strong>Codice QR</strong> da inquadrare con Tablet o Smartphone.
+            Inserisci il nome scelto su Netlify (ad esempio <strong>mio-birrificio</strong>). Il sistema genera automaticamente il link esatto e il <strong>Codice QR</strong> da inquadrare con Tablet o Smartphone.
           </p>
 
           <div className="flex items-center gap-2 text-xs">

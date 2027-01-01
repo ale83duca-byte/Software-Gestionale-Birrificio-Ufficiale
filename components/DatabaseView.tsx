@@ -528,20 +528,20 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({ selectedYear }) => {
                                 list="internal-client-options"
                                 value={breweryProfile.internalClientName}
                                 onChange={e => setBreweryProfile(p => ({ ...p, internalClientName: e.target.value }))}
-                                placeholder="Es. ALVERESE"
+                                placeholder="Es. INTERNO"
                             />
                             <datalist id="internal-client-options">
                                 {clienti.map(c => <option key={c.id} value={c.nome} />)}
                             </datalist>
                         </Field>
                         <Field label="Partita IVA">
-                            <Input value={breweryProfile.partitaIva} onChange={e => setBreweryProfile(p => ({ ...p, partitaIva: e.target.value }))} placeholder="Es. 01234567890" />
+                            <Input value={breweryProfile.partitaIva} onChange={e => setBreweryProfile(p => ({ ...p, partitaIva: e.target.value }))} placeholder="11 cifre (es. 00000000000)" />
                         </Field>
                         <Field label="Codice Fiscale">
                             <Input value={breweryProfile.codiceFiscale || ''} onChange={e => setBreweryProfile(p => ({ ...p, codiceFiscale: e.target.value.toUpperCase() }))} placeholder="C.F. azienda o titolare" />
                         </Field>
                         <Field label="Codice Accisa (ADM Dogane)">
-                            <Input value={breweryProfile.codiceAccisa || ''} onChange={e => setBreweryProfile(p => ({ ...p, codiceAccisa: e.target.value }))} placeholder="Es. IT00GRX00001A" />
+                            <Input value={breweryProfile.codiceAccisa || ''} onChange={e => setBreweryProfile(p => ({ ...p, codiceAccisa: e.target.value }))} placeholder="Es. IT00XXX00001A" />
                         </Field>
                         <Field label="Codice SDI (7 car.)">
                             <Input maxLength={7} value={breweryProfile.codiceUnivocoSdi || ''} onChange={e => setBreweryProfile(p => ({ ...p, codiceUnivocoSdi: e.target.value.toUpperCase() }))} placeholder="0000000" />
@@ -550,7 +550,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({ selectedYear }) => {
                             <Input value={breweryProfile.indirizzo} onChange={e => setBreweryProfile(p => ({ ...p, indirizzo: e.target.value }))} placeholder="Via / Località, Civico" />
                         </Field>
                         <Field label="CAP, Città e Provincia">
-                            <Input value={breweryProfile.capCittaProvincia} onChange={e => setBreweryProfile(p => ({ ...p, capCittaProvincia: e.target.value }))} placeholder="Es. 58100 Grosseto (GR)" />
+                            <Input value={breweryProfile.capCittaProvincia} onChange={e => setBreweryProfile(p => ({ ...p, capCittaProvincia: e.target.value }))} placeholder="Es. 00100 Città (PR)" />
                         </Field>
                         <Field label="Telefono">
                             <Input value={breweryProfile.telefono || ''} onChange={e => setBreweryProfile(p => ({ ...p, telefono: e.target.value }))} placeholder="Recapito telefonico" />

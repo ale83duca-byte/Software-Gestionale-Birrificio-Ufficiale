@@ -1126,7 +1126,7 @@ export const exportPackagedBeerOrderToExcel = (
     const ws_data: (string | number | null)[][] = [];
     const styles: { [cell: string]: any } = {};
 
-    const issuerName = profile?.ragioneSociale?.trim() || 'BIRRIFICIO ALVERESE';
+    const issuerName = profile?.ragioneSociale?.trim() || 'BIRRIFICIO CENTRALE';
     const issuerAddr = profile?.indirizzo?.trim() || '';
     const issuerCity = profile?.capCittaProvincia?.trim() || '';
     const issuerTax = [

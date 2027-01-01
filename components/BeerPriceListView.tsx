@@ -23,7 +23,7 @@ export const BeerPriceListView: React.FC<BeerPriceListViewProps> = ({ selectedYe
     const [isGeneralListEditable, setIsGeneralListEditable] = useState(false);
     const [allBeers, setAllBeers] = useState<string[]>([]);
     const [selectedBeerToAdd, setSelectedBeerToAdd] = useState('');
-    const [internalClientLabel, setInternalClientLabel] = useState('ALVERESE');
+    const [internalClientLabel, setInternalClientLabel] = useState('INTERNO');
 
     const loadData = useCallback(async () => {
         setIsLoading(true);

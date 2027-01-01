@@ -42,10 +42,10 @@ export const PackagedBeerOrdersView: React.FC<PackagedBeerOrdersViewProps> = ({ 
     
     const [orders, setOrders] = useState<PackagedBeerOrder[]>([]);
     const [clients, setClients] = useState<Cliente[]>([]);
-    const [alvereseStock, setAlvereseStock] = useState<StockByBeer>({});
+    const [internalStock, setInternalStock] = useState<StockByBeer>({});
     const [priceList, setPriceList] = useState<BeerPriceList[]>([]);
     const [clientOffers, setClientOffers] = useState<ClientOffer[]>([]);
-    const [internalClientName, setInternalClientName] = useState('ALVERESE');
+    const [internalClientName, setInternalClientName] = useState('INTERNO');
     const [breweryProfile, setBreweryProfile] = useState<BreweryProfile>({ ...DEFAULT_BREWERY_PROFILE });
     
     const [selectedClient, setSelectedClient] = useState('');
@@ -103,7 +103,7 @@ export const PackagedBeerOrdersView: React.FC<PackagedBeerOrdersViewProps> = ({ 
                     dataScadenza: item.dataScadenza,
                 });
             });
-            setAlvereseStock(stock);
+            setInternalStock(stock);
         }
         setIsLoading(false);
     }, [selectedYear]);
@@ -178,11 +178,11 @@ export const PackagedBeerOrdersView: React.FC<PackagedBeerOrdersViewProps> = ({ 
     const addItem = () => setOrderItems([...orderItems, { beerName: '', lotto: '', format: '', quantity: 0, price: 0, total: 0 }]);
     const removeItem = (index: number) => setOrderItems(orderItems.filter((_, i) => i !== index));
 
-    const availableBeers = useMemo(() => Object.keys(alvereseStock), [alvereseStock]);
+    const availableBeers = useMemo(() => Object.keys(internalStock), [internalStock]);
 
     const getLottoExpiry = (beerName: string, lotto: string, format?: string): string => {
-        if (!beerName || !lotto || !alvereseStock[beerName]) return '';
-        const matching = alvereseStock[beerName].filter(
+        if (!beerName || !lotto || !internalStock[beerName]) return '';
+        const matching = internalStock[beerName].filter(
             item => item.lotto === lotto && (!format || item.formato === format) && item.dataScadenza
         );
         return matching[0]?.dataScadenza || '';
@@ -190,8 +190,8 @@ export const PackagedBeerOrdersView: React.FC<PackagedBeerOrdersViewProps> = ({ 
 
     // Ordina sempre i lotti per criterio FEFO (First-Expired, First-Out: scadenza più ravvicinata in cima)
     const availableLottos = (beerName: string) => {
-        if (!beerName || !alvereseStock[beerName]) return [];
-        const uniqueLottos = [...new Set(alvereseStock[beerName].map(item => item.lotto))];
+        if (!beerName || !internalStock[beerName]) return [];
+        const uniqueLottos = [...new Set(internalStock[beerName].map(item => item.lotto))];
         return uniqueLottos.sort((a, b) => {
             const expA = parseItDateSafe(getLottoExpiry(beerName, a))?.getTime() ?? Number.MAX_SAFE_INTEGER;
             const expB = parseItDateSafe(getLottoExpiry(beerName, b))?.getTime() ?? Number.MAX_SAFE_INTEGER;
@@ -200,11 +200,11 @@ export const PackagedBeerOrdersView: React.FC<PackagedBeerOrdersViewProps> = ({ 
     };
 
     const getFefoBetterLotSuggestion = (beerName: string, selectedLotto: string, format: string) => {
-        if (!beerName || !selectedLotto || !alvereseStock[beerName]) return null;
+        if (!beerName || !selectedLotto || !internalStock[beerName]) return null;
         const selectedExpMs = parseItDateSafe(getLottoExpiry(beerName, selectedLotto, format || undefined))?.getTime();
         if (!selectedExpMs) return null;
 
-        const candidates = alvereseStock[beerName].filter(item => {
+        const candidates = internalStock[beerName].filter(item => {
             if (item.lotto === selectedLotto || item.quantita <= 0) return false;
             if (format && item.formato !== format) return false;
             const ms = parseItDateSafe(item.dataScadenza)?.getTime();
@@ -221,8 +221,8 @@ export const PackagedBeerOrdersView: React.FC<PackagedBeerOrdersViewProps> = ({ 
     };
 
     const availableFormats = (beerName: string, lotto: string) => {
-        if (!beerName || !lotto || !alvereseStock[beerName]) return [];
-        const formats = alvereseStock[beerName]
+        if (!beerName || !lotto || !internalStock[beerName]) return [];
+        const formats = internalStock[beerName]
             .filter(item => item.lotto === lotto)
             .map(item => item.formato);
         return [...new Set(formats)];
@@ -230,7 +230,7 @@ export const PackagedBeerOrdersView: React.FC<PackagedBeerOrdersViewProps> = ({ 
 
     const getAvailableQuantity = (beerName: string, lotto: string, format: string) => {
         if (!beerName || !lotto || !format) return 0;
-        return alvereseStock[beerName]
+        return internalStock[beerName]
             ?.filter(item => item.lotto === lotto && item.formato === format)
             .reduce((sum, item) => sum + item.quantita, 0) || 0;
     };

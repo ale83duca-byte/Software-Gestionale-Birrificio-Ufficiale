@@ -18,8 +18,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$desktop = [Environment]::GetFolderPath('Desktop'); " ^
   "$shortcutPath = Join-Path $desktop 'Brew Panda.lnk'; " ^
   "$shortcut = $ws.CreateShortcut($shortcutPath); " ^
-  "$target = if (Test-Path '%~dp01_AVVIA_BREW_PANDA.bat') { '%~dp01_AVVIA_BREW_PANDA.bat' } else { '%~dp0AVVIA_BREW_PANDA.bat' }; " ^
-  "$shortcut.TargetPath = $target; " ^
+  "$shortcut.TargetPath = '%~dp01_AVVIA_BREW_PANDA.bat'; " ^
   "$shortcut.WorkingDirectory = '%~dp0'; " ^
   "$shortcut.Description = 'Brew Panda - Gestionale Birrificio'; " ^
   "$shortcut.IconLocation = '%~dp0brew_panda.ico,0'; " ^

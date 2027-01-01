@@ -1,9 +1,77 @@
-Copyright (c) 2026 Alessio Duca
+Brew Panda Source-Available License (No Resale & Brand Protection)
+Copyright (c) 2026 Alessio Duca. Tutti i diritti riservati / All rights reserved.
 
-Tutti i diritti riservati.
+================================================================================
+VERSIONE ITALIANA
+================================================================================
 
-Il software "BrewPanda" e i relativi file di accompagnamento sono di proprietà esclusiva di Alessio Duca. 
+Con la presente viene concesso l'accesso al codice sorgente del software
+"Brew Panda" (di seguito il "Software") secondo i seguenti termini:
 
-Non è concessa l'autorizzazione all'uso, alla copia, alla modifica, alla fusione, alla pubblicazione, alla distribuzione, alla sottolicenza o alla vendita di copie del Software.
+1. USI CONSENTITI
+   È consentito scaricare, visualizzare, installare, eseguire (in locale offline
+   su PC/USB o su un proprio spazio web privato, ad esempio Netlify) e
+   modificare il Software per uso personale o per l'operatività interna della
+   propria azienda/birrificio, senza costi di licenza.
 
-Il codice è reso pubblico esclusivamente per scopi di revisione e portfolio. Qualsiasi altro utilizzo è severamente vietato senza previa autorizzazione scritta del titolare del copyright.
+2. DIVIETO DI RIVENDITA E USO COMMERCIALE A TERZI
+   Non è consentito vendere, rivendere, noleggiare, concedere in sublicenza,
+   distribuire a pagamento o offrire il Software (né sue versioni modificate o
+   derivate) come prodotto commerciale, pacchetto di consulenza o servizio
+   cloud/SaaS a terzi, senza previa autorizzazione scritta del titolare del
+   copyright.
+
+3. TUTELA DEL NOME E DEL MARCHIO "Brew Panda" / "BrewPanda"
+   È espressamente vietato utilizzare il nome "Brew Panda", "BrewPanda", il
+   relativo logo o qualsiasi denominazione simile per promuovere, rivendere,
+   commercializzare o distribuire versioni modificate, fork o servizi basati
+   sul Software, senza previa autorizzazione scritta del titolare.
+
+4. CONSERVAZIONE DEL COPYRIGHT
+   Ogni copia o versione modificata consentita del Software deve mantenere
+   integro il presente avviso di copyright e questa licenza.
+
+5. ESCLUSIONE DI GARANZIA
+   IL SOFTWARE VIENE FORNITO "COSÌ COM'È" ("AS IS"), SENZA GARANZIE DI ALCUN
+   TIPO, ESPLICITE O IMPLICITE, INCLUSE A TITOLO ESEMPLIFICATIVO LE GARANZIE
+   DI COMMERCIABILITÀ, IDONEITÀ PER UNO SCOPO PARTICOLARE E NON VIOLAZIONE.
+   IN NESSUN CASO IL TITOLARE DEL COPYRIGHT SARÀ RESPONSABILE PER EVENTUALI
+   DANNI, PERDITE DI DATI O ALTRE RESPONSABILITÀ DERIVANTI DALL'USO O
+   DALL'IMPOSSIBILITÀ DI UTILIZZARE IL SOFTWARE.
+
+================================================================================
+ENGLISH VERSION
+================================================================================
+
+Access to the source code of "Brew Panda" (the "Software") is granted under the
+following terms:
+
+1. PERMITTED USES
+   You may download, view, install, run (offline locally on PC/USB or deployed
+   on your own private hosting account, such as Netlify), and modify the
+   Software for personal use or internal operations of your own brewery or
+   organization, free of charge.
+
+2. NO RESALE OR COMMERCIAL OFFERING TO THIRD PARTIES
+   You may NOT sell, resell, rent, sublicense, distribute for a fee, or offer
+   the Software (or any modified or derivative version) as a commercial
+   product, paid bundle, or hosted/SaaS service to third parties without prior
+   written permission from the copyright holder.
+
+3. TRADEMARK & NAME PROTECTION ("Brew Panda" / "BrewPanda")
+   You may NOT use the name "Brew Panda", "BrewPanda", its logo, or any
+   confusingly similar name to market, resell, commercialize, or distribute
+   modified versions, forks, or services based on the Software without prior
+   written permission from the copyright holder.
+
+4. COPYRIGHT NOTICE
+   All permitted copies or modifications of the Software must retain this
+   copyright notice and license text intact.
+
+5. DISCLAIMER OF WARRANTY
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL
+   THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, DATA LOSS, OR OTHER
+   LIABILITY ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE
+   USE OR OTHER DEALINGS IN THE SOFTWARE.

@@ -29,7 +29,7 @@ const ROOT_SOURCE_FILES = [
   'postcss.config.js',
   'manifest.json',
 ];
-const SOURCE_DIRS = ['components', 'services', 'utils', 'hooks', 'i18n', 'locales', 'public'];
+const SOURCE_DIRS = ['components', 'services', 'utils', 'hooks', 'i18n', 'public'];
 const TEXT_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.css', '.html', '.json', '.svg']);
 
 function collectSourceFiles(absDir, relBase, out) {

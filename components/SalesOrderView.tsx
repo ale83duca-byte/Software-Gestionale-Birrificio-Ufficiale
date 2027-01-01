@@ -42,7 +42,7 @@ export const SalesOrderView: React.FC<SalesOrderViewProps> = ({ selectedYear, on
     const [clients, setClients] = useState<Cliente[]>([]);
     const [beerStock, setBeerStock] = useState<StockByClient>({});
     const [restingInBreweryLiters, setRestingInBreweryLiters] = useState(0);
-    const [internalClientName, setInternalClientName] = useState('ALVERESE');
+    const [internalClientName, setInternalClientName] = useState('INTERNO');
     const [breweryProfile, setBreweryProfile] = useState<BreweryProfile>({ ...DEFAULT_BREWERY_PROFILE });
 
     const [selectedClient, setSelectedClient] = useState('');

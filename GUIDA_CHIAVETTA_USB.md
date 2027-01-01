@@ -1,75 +1,94 @@
-# 🐼 Brew Panda - Guida Completa per Chiavetta USB & Applicazione Desktop
+# 🐼 Brew Panda — Guida Rapida per PC Offline & Chiavetta USB
 
-Questa guida ti spiega come portare **Brew Panda** sempre con te su una **chiavetta USB** ed eseguirlo su qualsiasi computer Windows come una **vera applicazione desktop** (in una finestra nativa indipendente, senza barre degli indirizzi, senza schede del browser e con tutti i dati salvati direttamente sulla chiavetta).
+Questa guida spiega come installare ed eseguire **Brew Panda v2.0.7 ERP** in locale su **Windows** (PC o chiavetta USB) come una **vera applicazione desktop offline**, senza dipendere da Internet o servizi cloud esterni.
 
 ---
 
-## ⚡ 1. Come copiare e avviare Brew Panda
+## ⚡ 1. Preparazione e Avvio
 
-1. Collega la chiavetta USB al computer.
-2. Crea una cartella sulla chiavetta (es. `BrewPanda`) e copia al suo interno tutti i file del programma:
-   - La cartella **`dist/`** *(FONDAMENTALE: contiene l'applicazione già pronta e ottimizzata, circa 1.5 MB)*
-   - I file di avvio: **`AVVIA_BREW_PANDA.bat`**, **`launcher.cjs`**, **`brew_panda.ico`**, **`Crea_Collegamento_Desktop.bat`**
+1. Scarica il pacchetto (o clona il repository) ed estrai tutto in una cartella sul PC oppure su una chiavetta USB (es. `BrewPanda\`).
+2. Assicurati che nella cartella siano presenti:
+   - `app_dist/` *(applicazione precompilata pronta all'avvio offline)* — oppure i sorgenti completi con `package.json` (in tal caso al primo avvio verrà compilata automaticamente)
+   - `launcher.cjs` *(server HTTP locale + gestione finestra desktop + auto-backup)*
+   - `1_AVVIA_BREW_PANDA.bat`, `2_CREA_COLLEGAMENTO_DESKTOP.bat`, `3_ARRESTA_BREW_PANDA.bat`
+   - `brew_panda.ico`
 3. Fai doppio clic su:
    ```text
-   AVVIA_BREW_PANDA.bat
+   1_AVVIA_BREW_PANDA.bat
    ```
 
-### Cosa succede automaticamente:
-- L'applicazione legge i file dalla cartella `dist/` e si avvia in **0.1 secondi**.
-- Rileva in automatico **Microsoft Edge** (presente su tutti i Windows 10 e Windows 11) o **Google Chrome**.
-- **Brew Panda si apre immediatamente come applicazione desktop a sé stante**, con la sua icona ufficiale, senza URL, senza schede e a schermo intero.
+### Cosa succede automaticamente
+- Il launcher verifica che la build locale (`dist/` o `app_dist/`) corrisponda esattamente ai sorgenti tramite hash SHA-256 (`source-hash.txt`).
+  - Se la build è aggiornata, l'app si avvia istantaneamente offline.
+  - Se mancano `node_modules/` o la build non è presente/aggiornata, al **primo avvio** installa le dipendenze e compila automaticamente (serve connessione Internet solo quella prima volta; dal secondo avvio torna 100% offline).
+- Rileva automaticamente **Google Chrome**, **Microsoft Edge** o **Brave**.
+- Apre Brew Panda su `http://127.0.0.1:3000` in una **finestra desktop dedicata** (senza barra indirizzi né schede), con un profilo browser isolato dentro la cartella del programma.
+
+> **Nota sulla porta 3000:** assicurati che nessun altro programma locale stia già occupando la porta `3000` prima di avviare Brew Panda.
 
 ---
 
-## 💾 2. Dove vengono salvati i tuoi dati (Portabilità Totale)
+## 💾 2. Dove vengono salvati i dati (Portabilità & Sicurezza)
 
-Tutti i dati del gestionale (magazzino materie prime, ricette, lotti, cotte, cantina, ordini birra confezionata, listini prezzi, clienti e impostazioni):
-- Vengono salvati **esclusivamente sulla chiavetta USB** nella cartella:
+Tutti i dati del birrificio (materie prime, ricette, cotte, cantina, magazzino birre, parco fusti, gas, clienti, DDT, fatture e impostazioni) restano **solo in locale**:
+
+- **Profilo browser isolato (IndexedDB):**
   ```text
   data\profile\
   ```
-- **Vantaggi fondamentali**:
-  - Non lasci alcuna traccia né dati aziendali sul PC su cui inserisci la chiavetta.
-  - Se usi il programma su diversi computer (ufficio, laboratorio birrificio, computer portatile o a casa), **hai sempre con te l'intero archivio aggiornato all'ultimo secondo**.
-  - Funziona al **100% offline** (non serve connessione Internet).
-
----
-
-## 🛑 3. Come chiudere l'applicazione in sicurezza
-
-1. Chiudi la finestra di Brew Panda cliccando sulla classica `X` in alto a destra.
-2. Nella finestra nera del launcher premi `CTRL+C` o chiudila.
-3. Per assicurarti che nessun processo sia rimasto attivo prima di staccare la USB, puoi anche fare doppio clic su:
-   ```text
-   ARRESTA_BREW_PANDA.bat
-   ```
-4. Fai clic su "Rimozione sicura dell'hardware" nella barra di Windows e scollega la chiavetta.
-
----
-
-## 💻 4. Requisito Node.js (Se usi un PC privo di Node.js)
-
-Se usi il programma su un computer che **non ha Node.js installato**, puoi rendere la chiavetta **completamente autonoma al 100%** in modo semplicissimo:
-1. Scarica lo zip di Node.js (versione Windows x64) dal sito ufficiale:  
-   `https://nodejs.org/dist/v20.18.0/node-v20.18.0-win-x64.zip`
-2. Estrai il contenuto dello zip dentro una cartella denominata **`nodejs`** nella radice della tua chiavetta USB (in modo che il file `node.exe` si trovi in `chiavetta:\BrewPanda\nodejs\node.exe`).
-3. Da quel momento, Brew Panda funzionerà su **qualsiasi computer Windows del mondo**, anche se bloccato o senza permessi di amministratore!
-
----
-
-## 🖥️ 5. Creare un'icona sul Desktop del PC
-
-Se usi spesso un determinato computer, puoi creare un collegamento rapido sul Desktop:
-- Fai doppio clic su:
+- **Backup automatici giornalieri in chiaro (JSON):**
   ```text
-  Crea_Collegamento_Desktop.bat
+  data\backups\
   ```
-  Verrà creata un'icona sul Desktop chiamata **Brew Panda** per avviarlo con un solo clic.
+  Il server locale salva automaticamente `brewpanda_backup_YYYY-MM-DD.json` (conservando gli ultimi 30 giorni) e la copia più recente `brewpanda_latest.json`.
+
+> **Privacy GitHub:** la cartella `data/` e tutti i file `*.json` di backup sono esclusi dal file `.gitignore` per impedire il caricamento accidentale di dati aziendali su GitHub.
 
 ---
 
-## 📦 6. Backup dei Dati
+## 🛑 3. Chiusura Sicura (Prima di scollegare la USB)
 
-- **Metodo Diretto**: Fai semplicemente una copia della cartella `data\` dalla chiavetta USB al tuo computer o su un cloud drive (Google Drive, Dropbox, OneDrive).
-- **Dall'interno del programma**: Nella sezione **Database / Impostazioni**, clicca su **"Esporta Database (JSON)"** o **"Esporta Excel"** per avere un backup completo esportato in qualsiasi momento.
+1. Chiudi la finestra di Brew Panda cliccando sulla `X`.
+2. Chiudi la finestra terminale del launcher (oppure premi `CTRL+C`).
+3. Per verificare che il server locale sulla porta `3000` sia spento, esegui:
+   ```text
+   3_ARRESTA_BREW_PANDA.bat
+   ```
+4. Usa **"Rimozione sicura dell'hardware"** di Windows prima di estrarre la chiavetta USB.
+
+---
+
+## 💻 4. Requisito Node.js (Modalità 100% Portatile)
+
+Per avviare Brew Panda su un PC Windows **senza Node.js installato**, puoi includere Node.js portatile direttamente nella cartella/chiavetta:
+
+### Metodo automatico (PowerShell)
+Esegui lo script incluso nel progetto:
+```text
+scripts\scarica_node_portatile.ps1
+```
+
+### Metodo manuale
+1. Scarica Node.js LTS per Windows x64 in formato `.zip` dal sito ufficiale [nodejs.org](https://nodejs.org/).
+2. Estrai il contenuto dentro una cartella chiamata `nodejs\` nella root del programma, così che esista:
+   ```text
+   BrewPanda\nodejs\node.exe
+   ```
+3. Da quel momento `1_AVVIA_BREW_PANDA.bat` userà automaticamente la copia portatile senza richiedere privilegi di amministratore.
+
+---
+
+## 🖥️ 5. Collegamento sul Desktop
+
+Per creare un'icona con il logo ufficiale sul Desktop di Windows, fai doppio clic su:
+```text
+2_CREA_COLLEGAMENTO_DESKTOP.bat
+```
+
+---
+
+## 🔄 6. Backup Manuale e Scambio Dati con Tablet / Smartphone
+
+- **Backup diretto:** copia la cartella `data\` su un disco esterno o archivio privato.
+- **Dall'app:** usa **"Esporta Tutti i Dati"** nel menu laterale per generare un file `.json` completo di tutti gli anni.
+- **Con Tablet/Smartphone (PWA su Netlify):** non essendoci un server cloud centrale, lo scambio dati tra PC e dispositivi mobili avviene in totale privacy esportando il file `.json` e importandolo sull'altro dispositivo con **"Importa Dati"**.
